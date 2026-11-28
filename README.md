@@ -192,8 +192,9 @@ count as failures; cancelled and skipped runs change nothing. Each workflow has 
 found again by a hidden `<!-- main-red: .github/workflows/<file> -->` line. Pull request runs, runs
 by hand and other branches are ignored, so it can watch workflows that also run on pull requests.
 
-Runs can finish out of order. Before it acts, the action looks up the newest finished run of the
-workflow on the branch for the same event (push or schedule); when that is a newer run than the one it was started for, it does
+Runs can finish out of order. Before it acts, the action looks up the newest finished push or
+scheduled run of the workflow on the branch; when that is a newer run than the one it was started
+for, it does
 nothing, so an older success can't close the issue a newer failure opened (nor an older failure
 open one after a newer success). Like `nightly-issues`, it lists the open issues again right before
 opening one, so two failures finishing together open one issue. Don't give this workflow a

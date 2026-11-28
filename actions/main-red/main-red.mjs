@@ -53,14 +53,21 @@ export function plan(run, defaultBranch, open) {
 }
 
 /**
- * The newest finished run of the workflow on the branch for the same event, when it is newer than
- * `run`.
+ * The newest finished push or scheduled run of the workflow on the branch, when it is newer than
+ * `run`. Both events share the workflow's issue, so a late run of either kind must not undo what a
+ * newer run of the other kind said.
  */
 export async function newerRun(api, repo, branch, run) {
-  const { workflow_runs: runs } = await api(
-    `/repos/${repo}/actions/workflows/${run.workflow_id}/runs?branch=${encodeURIComponent(branch)}&event=${encodeURIComponent(run.event)}&status=completed&per_page=1`,
+  const lists = await Promise.all(
+    [...EVENTS].map((event) =>
+      api(
+        `/repos/${repo}/actions/workflows/${run.workflow_id}/runs?branch=${encodeURIComponent(branch)}&event=${event}&status=completed&per_page=1`,
+      ),
+    ),
   );
-  const newest = runs[0];
+  const newest = lists
+    .flatMap((l) => l.workflow_runs.slice(0, 1))
+    .sort((a, b) => b.run_number - a.run_number)[0];
   return newest && newest.run_number > run.run_number ? newest : null;
 }
 
@@ -80,9 +87,7 @@ export async function main(env = process.env, fetchImpl = globalThis.fetch, log 
   // newer one said (close the issue its failure opened, or open one although it passed).
   const newer = await newerRun(api, repo, branch, run);
   if (newer) {
-    log(
-      `A newer ${run.event} run (#${newer.run_number}, ${newer.conclusion}) finished first: it decides.`,
-    );
+    log(`A newer run (#${newer.run_number}, ${newer.conclusion}) finished first: it decides.`);
     return;
   }
   const actions = plan(run, branch, await openIssues(api, repo, label, KIND));

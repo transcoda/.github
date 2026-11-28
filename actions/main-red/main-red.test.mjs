@@ -75,6 +75,8 @@ describe('main', () => {
   const list = 'GET /repos/o/r/issues?state=open&labels=main-red&per_page=100&page=1';
   const runs =
     'GET /repos/o/r/actions/workflows/42/runs?branch=main&event=push&status=completed&per_page=1';
+  const scheduled =
+    'GET /repos/o/r/actions/workflows/42/runs?branch=main&event=schedule&status=completed&per_page=1';
   const env = (over) => ({
     GITHUB_TOKEN: 't',
     GITHUB_REPOSITORY: 'o/r',
@@ -85,20 +87,19 @@ describe('main', () => {
   it('an older success that finishes after a newer failure leaves the issue open', async () => {
     const gh = fakeGitHub({
       [runs]: { workflow_runs: [{ run_number: 8, conclusion: 'failure' }] },
+      [scheduled]: { workflow_runs: [] },
       [list]: [{ number: 4, body: '<!-- main-red: .github/workflows/ci.yml -->' }],
     });
     const lines = [];
     await main(env({ conclusion: 'success' }), gh.fetch, (l) => lines.push(l));
-    assert.deepEqual(
-      gh.calls.map((c) => c.key),
-      [runs],
-    );
-    assert.equal(lines.at(-1), 'A newer push run (#8, failure) finished first: it decides.');
+    assert.deepEqual(gh.calls.map((c) => c.key).sort(), [runs, scheduled].sort());
+    assert.equal(lines.at(-1), 'A newer run (#8, failure) finished first: it decides.');
   });
 
   it('acts when the run is the newest finished one', async () => {
     const gh = fakeGitHub({
       [runs]: { workflow_runs: [{ run_number: 7, conclusion: 'success' }] },
+      [scheduled]: { workflow_runs: [{ run_number: 3, conclusion: 'failure' }] },
       [list]: [{ number: 4, body: '<!-- main-red: .github/workflows/ci.yml -->' }],
       'POST /repos/o/r/issues/4/comments': {},
       'PATCH /repos/o/r/issues/4': {},
@@ -111,6 +112,7 @@ describe('main', () => {
   it('opens the issue with the label', async () => {
     const gh = fakeGitHub({
       [runs]: { workflow_runs: [] },
+      [scheduled]: { workflow_runs: [] },
       [list]: [],
       'POST /repos/o/r/issues': { number: 12 },
     });
@@ -141,19 +143,23 @@ describe('main', () => {
     assert.equal(gh.calls.length, 0);
   });
 
-  it('compares a scheduled run with newer scheduled runs only', async () => {
-    const scheduled =
-      'GET /repos/o/r/actions/workflows/42/runs?branch=main&event=schedule&status=completed&per_page=1';
+  it('a late run of one event defers to a newer run of the other', async () => {
+    // Scheduled #7 succeeds after push #8 failed: it must not close #8's issue.
     const gh = fakeGitHub({
-      [scheduled]: { workflow_runs: [{ run_number: 9, conclusion: 'success' }] },
+      [runs]: { workflow_runs: [{ run_number: 8, conclusion: 'failure' }] },
+      [scheduled]: { workflow_runs: [{ run_number: 7, conclusion: 'success' }] },
     });
     const lines = [];
-    await main(env({ event: 'schedule' }), gh.fetch, (l) => lines.push(l));
-    assert.deepEqual(
-      gh.calls.map((c) => c.key),
-      [scheduled],
-    );
-    assert.equal(lines.at(-1), 'A newer schedule run (#9, success) finished first: it decides.');
+    await main(env({ event: 'schedule', conclusion: 'success' }), gh.fetch, (l) => lines.push(l));
+    assert.equal(lines.at(-1), 'A newer run (#8, failure) finished first: it decides.');
+    // Push #6 fails after scheduled #7 passed: it must not open an issue.
+    const gh2 = fakeGitHub({
+      [runs]: { workflow_runs: [{ run_number: 6, conclusion: 'failure' }] },
+      [scheduled]: { workflow_runs: [{ run_number: 7, conclusion: 'success' }] },
+    });
+    const lines2 = [];
+    await main(env({ run_number: 6 }), gh2.fetch, (l) => lines2.push(l));
+    assert.equal(lines2.at(-1), 'A newer run (#7, success) finished first: it decides.');
   });
 
   it('needs a workflow_run event', async () => {
