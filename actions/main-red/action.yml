@@ -1,5 +1,5 @@
 name: Main red
-description: Opens one issue per workflow when its push run on the default branch fails, comments while it keeps failing, and closes it when the workflow passes there again.
+description: Opens one issue per workflow when its push or scheduled run on the default branch fails, comments while it keeps failing, and closes it when the workflow passes there again.
 inputs:
   label:
     description: The label the issues get and are found by.
