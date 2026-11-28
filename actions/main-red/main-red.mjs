@@ -1,9 +1,10 @@
-// Keeps one issue open per workflow while its push runs on the default branch fail: opened on the
-// first failure, commented on while it keeps failing, closed when a push run passes again.
+// Keeps one issue open per workflow while its push or scheduled runs on the default branch fail:
+// opened on the first failure, commented on while it keeps failing, closed when a run passes again.
 // Run by action.yml from a `workflow_run` (completed) event:
 //   node main-red.mjs
 // Env: GITHUB_TOKEN, GITHUB_REPOSITORY, WORKFLOW_RUN (the event's workflow_run as JSON),
-// DEFAULT_BRANCH, LABEL. A run that was not a push to the default branch, or that ended neither
+// DEFAULT_BRANCH, LABEL. A run that was neither a push to the default branch nor a scheduled run
+// there (pull requests, runs by hand, other branches), or that ended neither
 // failed nor passed (cancelled, skipped), changes nothing.
 import { client } from '../../lib/github.mjs';
 import { apply, marker, openIssues } from '../../lib/issues.mjs';
@@ -12,6 +13,9 @@ import { isMain } from '../../lib/main.mjs';
 /** The marker kind in an issue body: `<!-- main-red: <workflow file> -->`. */
 export const KIND = 'main-red';
 const FAILED = new Set(['failure', 'timed_out', 'startup_failure']);
+/** The events whose runs on the default branch count: a push, and a schedule (which runs there). */
+export const EVENTS = new Set(['push', 'schedule']);
+const what = (event) => (event === 'schedule' ? 'a scheduled run on' : 'a push to');
 
 /**
  * What to do for one completed run. The issue is keyed by the workflow's file, so renaming the
@@ -23,7 +27,7 @@ const FAILED = new Set(['failure', 'timed_out', 'startup_failure']);
  * @returns {import('../../lib/issues.mjs').Action[]}
  */
 export function plan(run, defaultBranch, open) {
-  if (run.event !== 'push' || run.head_branch !== defaultBranch) return [];
+  if (!EVENTS.has(run.event) || run.head_branch !== defaultBranch) return [];
   const id = run.path.replace(/@.*$/, '');
   const number = open.find((i) => i.id === id)?.number;
   const where = `[run](${run.html_url}), commit ${run.head_sha.slice(0, 7)}`;
@@ -38,7 +42,7 @@ export function plan(run, defaultBranch, open) {
         kind: 'create',
         id,
         title: `Red ${defaultBranch}: ${run.name} fails`.slice(0, 250),
-        body: `The **${run.name}** workflow (\`${id}\`) failed on a push to \`${defaultBranch}\`: ${where}.\n\nIts log says which step. A failure that passed on the pull request is often a flaky test or a clash between two merges.\n\nThis issue gets a comment for every further failing run and is closed when the workflow passes on \`${defaultBranch}\` again.\n\n${marker(KIND, id)}`,
+        body: `The **${run.name}** workflow (\`${id}\`) failed on ${what(run.event)} \`${defaultBranch}\`: ${where}.\n\nIts log says which step. A failure that passed on the pull request is often a flaky test or a clash between two merges.\n\nThis issue gets a comment for every further failing run and is closed when the workflow passes on \`${defaultBranch}\` again.\n\n${marker(KIND, id)}`,
       },
     ];
   }
@@ -48,10 +52,13 @@ export function plan(run, defaultBranch, open) {
   return [];
 }
 
-/** The newest finished push run of the workflow on the branch, when it is newer than `run`. */
+/**
+ * The newest finished run of the workflow on the branch for the same event, when it is newer than
+ * `run`.
+ */
 export async function newerRun(api, repo, branch, run) {
   const { workflow_runs: runs } = await api(
-    `/repos/${repo}/actions/workflows/${run.workflow_id}/runs?branch=${encodeURIComponent(branch)}&event=push&status=completed&per_page=1`,
+    `/repos/${repo}/actions/workflows/${run.workflow_id}/runs?branch=${encodeURIComponent(branch)}&event=${encodeURIComponent(run.event)}&status=completed&per_page=1`,
   );
   const newest = runs[0];
   return newest && newest.run_number > run.run_number ? newest : null;
@@ -64,8 +71,8 @@ export async function main(env = process.env, fetchImpl = globalThis.fetch, log 
   const repo = env.GITHUB_REPOSITORY ?? '';
   const branch = env.DEFAULT_BRANCH || 'main';
   log(`${run.name} (${run.event} to ${run.head_branch}): ${run.conclusion}`);
-  if (run.event !== 'push' || run.head_branch !== branch) {
-    log(`Not a push to ${branch}: nothing to do.`);
+  if (!EVENTS.has(run.event) || run.head_branch !== branch) {
+    log(`Not a push or a scheduled run on ${branch}: nothing to do.`);
     return;
   }
   const api = client(env.GITHUB_TOKEN ?? '', fetchImpl);
@@ -73,7 +80,9 @@ export async function main(env = process.env, fetchImpl = globalThis.fetch, log 
   // newer one said (close the issue its failure opened, or open one although it passed).
   const newer = await newerRun(api, repo, branch, run);
   if (newer) {
-    log(`A newer push run (#${newer.run_number}, ${newer.conclusion}) finished first: it decides.`);
+    log(
+      `A newer ${run.event} run (#${newer.run_number}, ${newer.conclusion}) finished first: it decides.`,
+    );
     return;
   }
   const actions = plan(run, branch, await openIssues(api, repo, label, KIND));

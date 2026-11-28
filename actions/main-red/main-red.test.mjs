@@ -52,6 +52,16 @@ describe('plan', () => {
     assert.deepEqual(plan(run({ conclusion: 'success' }), 'main', []), []);
   });
 
+  it('acts on a scheduled run on the default branch too, and says so', () => {
+    const [a] = plan(run({ event: 'schedule', name: 'Verify image' }), 'main', []);
+    assert.equal(a.kind, 'create');
+    assert.equal(a.title, 'Red main: Verify image fails');
+    assert.ok(a.body.includes('failed on a scheduled run on `main`'));
+    assert.ok(plan(run(), 'main', [])[0].body.includes('failed on a push to `main`'));
+    assert.deepEqual(plan(run({ event: 'schedule', head_branch: 'feature' }), 'main', []), []);
+    assert.deepEqual(plan(run({ event: 'workflow_dispatch' }), 'main', []), []);
+  });
+
   it('ignores cancelled runs, pull requests, other branches, and a ref after the path', () => {
     assert.deepEqual(plan(run({ conclusion: 'cancelled' }), 'main', []), []);
     assert.deepEqual(plan(run({ event: 'pull_request' }), 'main', []), []);
@@ -129,6 +139,21 @@ describe('main', () => {
       () => {},
     );
     assert.equal(gh.calls.length, 0);
+  });
+
+  it('compares a scheduled run with newer scheduled runs only', async () => {
+    const scheduled =
+      'GET /repos/o/r/actions/workflows/42/runs?branch=main&event=schedule&status=completed&per_page=1';
+    const gh = fakeGitHub({
+      [scheduled]: { workflow_runs: [{ run_number: 9, conclusion: 'success' }] },
+    });
+    const lines = [];
+    await main(env({ event: 'schedule' }), gh.fetch, (l) => lines.push(l));
+    assert.deepEqual(
+      gh.calls.map((c) => c.key),
+      [scheduled],
+    );
+    assert.equal(lines.at(-1), 'A newer schedule run (#9, success) finished first: it decides.');
   });
 
   it('needs a workflow_run event', async () => {
