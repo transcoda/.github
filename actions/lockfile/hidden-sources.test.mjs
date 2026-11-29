@@ -9,6 +9,7 @@ import {
   checkWorkspace,
   workspacePackages,
 } from './check-lockfile.mjs';
+import { blockScalar } from './links.mjs';
 
 describe('checkWorkspace: quoted or escaped keys', () => {
   it('fails a double quote or backslash outside a comment', () => {
@@ -169,6 +170,23 @@ describe('checkLinks: link: versions in pnpm-lock.yaml', () => {
       '      link: 1.0.0',
     );
     assert.deepEqual(checkLinks(text), []);
+  });
+});
+
+describe('blockScalar', () => {
+  it('finds a block scalar header after a key or a dash, with or without a comment', () => {
+    for (const line of ['  a: |', '  a: >-', '  a: |2+ # c', '  - >', 'a:\t|-']) {
+      assert.equal(blockScalar(line), true, line);
+    }
+    for (const line of ['  a: b', '  a: b | c', "  a: '|'", '  a: |x', '|']) {
+      assert.equal(blockScalar(line), false, line);
+    }
+  });
+
+  it('stays fast on a long line of near misses', () => {
+    const started = performance.now();
+    blockScalar(`a${': >#'.repeat(50_000)}x`);
+    assert.ok(performance.now() - started < 500);
   });
 });
 

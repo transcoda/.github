@@ -52,7 +52,7 @@ export function checkLinks(text, workspacePackages) {
   for (const [i, line] of lines.entries()) {
     if (/^\s*(#|deprecated:)/.test(line)) continue;
     const at = `line ${i + 1}`;
-    if (/:\s+[|>][-+0-9]*\s*(#.*)?$/.test(line) || /^\s*-\s+[|>][-+0-9]*\s*$/.test(line)) {
+    if (blockScalar(line)) {
       problems.push(`${at}: a block scalar, which pnpm does not write`);
       continue;
     }
@@ -72,6 +72,22 @@ export function checkLinks(text, workspacePackages) {
     }
   }
   return problems;
+}
+
+/**
+ * Whether a line starts a block scalar: a `|` or `>` header (with its indicators) as the value of a
+ * key or a list item, optionally followed by a comment. Read token by token, in linear time.
+ * @param {string} line
+ */
+export function blockScalar(line) {
+  const tokens = line.trim().split(/\s+/);
+  return tokens.some(
+    (t, k) =>
+      k > 0 &&
+      /^[|>][-+0-9]*$/.test(t) &&
+      (tokens[k - 1]?.endsWith(':') || tokens[k - 1] === '-') &&
+      (k === tokens.length - 1 || tokens[k + 1]?.startsWith('#')),
+  );
 }
 
 /**
