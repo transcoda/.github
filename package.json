@@ -1,6 +1,6 @@
 {
   "name": "@transcoda/dev-config",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "private": true,
   "type": "module",
   "license": "GPL-3.0-only",
@@ -26,7 +26,8 @@
     "lib/glob.mjs",
     "lib/main.mjs",
     "actions/file-size/file-size.mjs",
-    "actions/lockfile/check-lockfile.mjs"
+    "actions/lockfile/check-lockfile.mjs",
+    "actions/lockfile/links.mjs"
   ],
   "scripts": {
     "lint": "biome check .",

@@ -308,7 +308,7 @@ describe('checkPackageLock', () => {
         JSON.stringify({
           lockfileVersion: 2,
           packages: {},
-          dependencies: { a: { dependencies: { b: evil } } },
+          dependencies: { a: { version: '1.0.0', dependencies: { b: evil } } },
         }),
       ),
       [

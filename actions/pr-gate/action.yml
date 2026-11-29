@@ -10,6 +10,9 @@ inputs:
   release-notes-prefix:
     description: Branch prefix of a release workflow's release-notes pull requests (github-actions[bot] on a branch of this repository), which need only the owner's approval. Empty for none.
     default: ''
+  invalidate-result:
+    description: "The evaluate step's `needs.invalidate.result`: on `failure` or `cancelled` it posts a failure on the head instead of a verdict (the label may still be on after a push)."
+    default: ''
   pr:
     description: The pull request to evaluate on a run by hand (workflow_dispatch).
     default: ${{ github.event.inputs.pr }}
@@ -27,4 +30,5 @@ runs:
         RISKY: ${{ inputs.risky }}
         RELEASE_NOTES_PREFIX: ${{ inputs.release-notes-prefix }}
         PR_NUMBER: ${{ inputs.pr }}
+        INVALIDATE_RESULT: ${{ inputs.invalidate-result }}
       run: node "$GITHUB_ACTION_PATH/pr-gate.mjs"

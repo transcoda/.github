@@ -6,7 +6,7 @@
 // Env: GITHUB_TOKEN, GITHUB_REPOSITORY, GITHUB_EVENT_NAME, GITHUB_EVENT_PATH, GITHUB_RUN_ID (set by
 // Actions); GATE_STEP (`invalidate` or `evaluate`), RISKY (the high-risk path globs, one per line;
 // needed to evaluate), RELEASE_NOTES_PREFIX (empty: no release-notes authors), PR_NUMBER (a run by
-// hand).
+// hand), INVALIDATE_RESULT (the `invalidate` job's result, for the evaluate step).
 import { readFileSync } from 'node:fs';
 import { matcher } from '../../lib/glob.mjs';
 import { isMain } from '../../lib/main.mjs';
@@ -159,16 +159,25 @@ async function postStatus(call, repo, sha, verdict) {
 async function gate(call, repo, number, config) {
   // An evaluation started by a review queues by head commit, not by pull request, so it can run
   // beside one started by the pull request and post after it. After posting, each reads the pull
-  // request again: if its head, base, labels or reviews moved while it worked, it evaluates again,
-  // so the last status posted is never from older inputs.
+  // request again: if its head, base, labels, reviews or CodeRabbit's open threads moved while it
+  // worked, it evaluates again, so the last status posted is never from older inputs.
   for (let round = 1; ; round++) {
     const seen = await evaluateOnce(call, repo, number, config);
     if (seen === undefined) return;
-    const [pr, reviews] = await Promise.all([
-      json(call, `/repos/${repo}/pulls/${number}`),
-      all(call, `/repos/${repo}/pulls/${number}/reviews`),
-    ]);
-    if (pr.state !== 'open' || inputsKey(pr, reviews) === seen) return;
+    let pr;
+    let key;
+    try {
+      pr = await json(call, `/repos/${repo}/pulls/${number}`);
+      key = await currentKey(call, repo, pr, config);
+    } catch (error) {
+      // Without the re-read, an overlapping evaluation's older success could stay: block instead.
+      await postStatus(call, repo, seen.sha, {
+        state: 'failure',
+        description: 'could not read the pull request again after the verdict; run pr-gate again',
+      }).catch((e) => console.log(`posting the failure: ${e.message}`));
+      throw error;
+    }
+    if (pr.state !== 'open' || key === seen.key) return;
     if (round === 3) {
       // Never leave a verdict from older inputs: block until the next event evaluates again.
       await postStatus(call, repo, pr.head.sha, {
@@ -181,7 +190,33 @@ async function gate(call, repo, number, config) {
   }
 }
 
-/** One evaluation; returns the key of the inputs it read, or nothing for a closed pull request. */
+/**
+ * The inputs key of the pull request as it is now: its reviews, its last push (a push or reopen
+ * started meanwhile, whose label removal may have failed, makes an older verdict stale) and, when
+ * external, CodeRabbit's threads.
+ */
+async function currentKey(call, repo, pr, config) {
+  const external = authorOf(pr, repo, config.releaseNotesPrefix) === 'external';
+  const [reviews, threads, runs] = await Promise.all([
+    all(call, `/repos/${repo}/pulls/${pr.number}/reviews`),
+    external ? reviewThreads(call, repo, pr.number) : [],
+    pushRuns(call, repo, pr),
+  ]);
+  return inputsKey(pr, reviews, unresolvedCodeRabbitThreads(threads), headSeenAt(runs, pr));
+}
+
+/** The pull request's own pr-gate runs: on its head branch, since it was opened. */
+function pushRuns(call, repo, pr) {
+  const query = new URLSearchParams({ event: 'pull_request_target' });
+  if (pr.head.ref) query.set('branch', pr.head.ref);
+  if (pr.created_at) query.set('created', `>=${pr.created_at}`);
+  return allRuns(call, `/repos/${repo}/actions/workflows/${WORKFLOW}/runs?${query}`);
+}
+
+/**
+ * One evaluation; returns the head it posted on and the key of the inputs it read, or nothing for
+ * a closed pull request.
+ */
 async function evaluateOnce(call, repo, number, config) {
   const pr = await json(call, `/repos/${repo}/pulls/${number}`);
   if (pr.state !== 'open') {
@@ -190,16 +225,13 @@ async function evaluateOnce(call, repo, number, config) {
   }
   const sha = pr.head.sha;
   await postStatus(call, repo, sha, { state: 'pending', description: 'evaluating' });
-  // The pull request's own pr-gate runs: on its head branch, since it was opened.
-  const runsQuery = new URLSearchParams({ event: 'pull_request_target' });
-  if (pr.head.ref) runsQuery.set('branch', pr.head.ref);
-  if (pr.created_at) runsQuery.set('created', `>=${pr.created_at}`);
   const [files, events, reviews, runs] = await Promise.all([
     all(call, `/repos/${repo}/pulls/${number}/files`),
     all(call, `/repos/${repo}/issues/${number}/events`),
     all(call, `/repos/${repo}/pulls/${number}/reviews`),
-    allRuns(call, `/repos/${repo}/actions/workflows/${WORKFLOW}/runs?${runsQuery}`),
+    pushRuns(call, repo, pr),
   ]);
+  const seenAt = headSeenAt(runs, pr);
   const added = labelAdded(pr, events);
   const author = authorOf(pr, repo, config.releaseNotesPrefix);
   // Only an external pull request needs CodeRabbit; its threads cost a GraphQL call per 100.
@@ -212,7 +244,7 @@ async function evaluateOnce(call, repo, number, config) {
       by: added.by,
       maintainer: !added.bot && (await maintainer(call, repo, added.by)),
     },
-    headSeenAt: headSeenAt(runs, pr) ?? new Date().toISOString(),
+    headSeenAt: seenAt ?? new Date().toISOString(),
     author,
     coderabbit: {
       review: coderabbitOnHead(reviews, sha),
@@ -224,13 +256,31 @@ async function evaluateOnce(call, repo, number, config) {
   console.log(`#${number} at ${sha}: ${verdict.state}: ${verdict.description}`);
   console.log(JSON.stringify(facts));
   await postStatus(call, repo, sha, verdict);
-  return inputsKey(pr, reviews);
+  return { sha, key: inputsKey(pr, reviews, facts.coderabbit.unresolved, seenAt) };
 }
 
 /**
- * Which pull requests to evaluate, from the event. The payload is only a hint: a number must be a
- * positive integer, a commit 40 hex digits, and the pull request itself is always read from the API.
+ * After the `invalidate` job failed or was cancelled: posts a failure on the pull request's head (as
+ * the API has it, else as the event payload has it), so an earlier success on a reopened, unchanged
+ * head can't stay. A failure only blocks, so the payload's commit is good enough for it.
  */
+async function blockHead(call, repo, number, payload) {
+  const fromPayload = payload.pull_request?.head?.sha;
+  let sha =
+    typeof fromPayload === 'string' && /^[0-9a-f]{40}$/.test(fromPayload) ? fromPayload : '';
+  try {
+    sha = (await json(call, `/repos/${repo}/pulls/${number}`)).head.sha;
+  } catch (e) {
+    console.log(
+      `#${number}: reading the pull request failed (${e.message}); using the event's head`,
+    );
+  }
+  if (!sha) throw new Error(`#${number}: no head commit to block`);
+  await postStatus(call, repo, sha, {
+    state: 'failure',
+    description: 'removing the risk-approved label after a push failed; run pr-gate again',
+  });
+}
 
 /**
  * The configuration from the env: the high-risk path test and the release-notes branch prefix.
@@ -243,7 +293,7 @@ export function configFrom(env) {
 export async function main(env = process.env, fetchImpl = globalThis.fetch) {
   const { GITHUB_TOKEN, GITHUB_REPOSITORY, GITHUB_EVENT_NAME, GITHUB_EVENT_PATH, GITHUB_RUN_ID } =
     env;
-  const { PR_NUMBER, GATE_STEP } = env;
+  const { PR_NUMBER, GATE_STEP, INVALIDATE_RESULT } = env;
   if (!GITHUB_TOKEN || !GITHUB_REPOSITORY || !GITHUB_EVENT_NAME || !GITHUB_EVENT_PATH) {
     throw new Error(
       'run in GitHub Actions: GITHUB_TOKEN, GITHUB_REPOSITORY, GITHUB_EVENT_NAME and GITHUB_EVENT_PATH',
@@ -266,6 +316,14 @@ export async function main(env = process.env, fetchImpl = globalThis.fetch) {
   }
   // Two steps, two jobs in pr-gate.yml: `invalidate` (push runs only, never queued behind
   // anything) and `evaluate` (one at a time per pull request).
+  if (
+    config !== undefined &&
+    (INVALIDATE_RESULT === 'failure' || INVALIDATE_RESULT === 'cancelled')
+  ) {
+    // The label may still be on after this push, so no verdict can be trusted: block the head.
+    for (const n of numbers) await blockHead(call, GITHUB_REPOSITORY, n, payload);
+    throw new Error(`the invalidate job's result was ${INVALIDATE_RESULT}; blocked the head`);
+  }
   if (config === undefined) {
     if (!t.removeLabel || !GITHUB_RUN_ID) throw new Error('invalidate runs only for a push event');
     for (const n of numbers) await invalidate(call, GITHUB_REPOSITORY, n, GITHUB_RUN_ID);
