@@ -1,0 +1,25 @@
+name: Lockfile sources
+description: Fails when the lockfiles resolve a package from anywhere but the npm registry and pinned commits of transcoda/.github, or the package-manager settings name another registry or a pnpmfile.
+inputs:
+  package-locks:
+    description: npm package-lock.json files to check too, one path per line, relative to root. Empty for none.
+    default: ''
+  root:
+    description: The checkout to check.
+    default: .
+runs:
+  using: composite
+  steps:
+    - name: Check the lockfile sources
+      shell: bash
+      env:
+        PACKAGE_LOCKS: ${{ inputs.package-locks }}
+        ROOT: ${{ inputs.root }}
+      run: |
+        args=()
+        while IFS= read -r file; do
+          file="${file#"${file%%[![:space:]]*}"}"
+          file="${file%"${file##*[![:space:]]}"}"
+          if [ -n "$file" ]; then args+=(--package-lock "$file"); fi
+        done <<< "$PACKAGE_LOCKS"
+        node "$GITHUB_ACTION_PATH/check-lockfile.mjs" "${args[@]}" -- "$ROOT"

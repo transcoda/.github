@@ -1,0 +1,30 @@
+name: PR gate
+description: Posts the pr-gate commit status (a high-risk path needs the risk-approved label added after the last push; an external pull request needs CodeRabbit's review and the owner's approval of its head), or removes the label after a push.
+inputs:
+  step:
+    description: '`invalidate` (remove the label after a push; the pr-gate.yml job of that name) or `evaluate` (post the status).'
+    required: true
+  risky:
+    description: The high-risk paths, one glob per line (the file-size syntax); a line starting with ! excludes. Needed to evaluate.
+    default: ''
+  release-notes-prefix:
+    description: Branch prefix of a release workflow's release-notes pull requests (github-actions[bot] on a branch of this repository), which need only the owner's approval. Empty for none.
+    default: ''
+  pr:
+    description: The pull request to evaluate on a run by hand (workflow_dispatch).
+    default: ${{ github.event.inputs.pr }}
+  token:
+    description: The job's token; see the README for the permissions each step needs.
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    - name: Remove the label after a push, or evaluate and post the status
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.token }}
+        GATE_STEP: ${{ inputs.step }}
+        RISKY: ${{ inputs.risky }}
+        RELEASE_NOTES_PREFIX: ${{ inputs.release-notes-prefix }}
+        PR_NUMBER: ${{ inputs.pr }}
+      run: node "$GITHUB_ACTION_PATH/pr-gate.mjs"
