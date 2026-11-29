@@ -8,8 +8,9 @@
 //   tarball on a registry package, and every URL in the file is allowed.
 //   The check reads the lines as pnpm writes them and fails on what it cannot read that way:
 //   double quotes or backslashes (quoted or escaped keys), a `resolution` or `tarball` key in
-//   any other form. A `link:` version must name another importer of the lockfile (a workspace
-//   package), seen from the importer it is in.
+//   any other form, or a block scalar. A `link:` version, in pnpm's one form, must name another
+//   importer of the lockfile, seen from the importer it is in, that pnpm-workspace.yaml's
+//   `packages` globs declare.
 // - Each npm package-lock.json named with --package-lock (core's docker/corepack one): a version 2
 //   or 3 lockfile whose every `resolved` is an allowed URL, and a registry URL is the tarball of
 //   that entry's own name and version; a link points at a package folder inside the lockfile, and
@@ -25,6 +26,7 @@
 // relative to it. Exits 0 when fine, 1 with one line per problem, 2 for bad arguments.
 import { existsSync, readFileSync } from 'node:fs';
 import { join, posix, resolve } from 'node:path';
+import { matcher } from '../../lib/glob.mjs';
 import { isMain } from '../../lib/main.mjs';
 
 const REGISTRY = 'https://registry.npmjs.org/';
@@ -75,11 +77,14 @@ export function urlsIn(line) {
 }
 
 /**
- * Problems in a pnpm-lock.yaml's text, each prefixed with its line number.
+ * Problems in a pnpm-lock.yaml's text, each prefixed with its line number. `packages` are the
+ * workspace's package globs (pnpm-workspace.yaml), which every link must match; leave them out
+ * to check links against the importers only.
  * @param {string} text
+ * @param {string[]} [packages]
  * @returns {string[]}
  */
-export function checkPnpmLock(text) {
+export function checkPnpmLock(text, packages) {
   const problems = [];
   for (const [i, line] of text.split('\n').entries()) {
     const at = `line ${i + 1}`;
@@ -121,24 +126,31 @@ export function checkPnpmLock(text) {
     }
     if (!fields.has('integrity')) problems.push(`${at}: resolution has no integrity hash`);
   }
-  problems.push(...checkLinks(text));
+  problems.push(...checkLinks(text, packages));
   return problems.sort((a, b) => lineOf(a) - lineOf(b));
 }
 
 /** @param {string} problem */
 const lineOf = (problem) => Number(/^line (\d+)/.exec(problem)?.[1] ?? 0);
 
-/** A value `link:<path>` after a key or a list dash, plain or in single quotes. */
-const LINK = /(?:^\s*-|:)\s+'?link:([^\s,}']*)/g;
+/** pnpm's one form of a link: `version: link:<path>` alone on its line, under an importer. */
+const CANONICAL_LINK = /^( +)version: link:([^\s'#,{}[\]]+)$/;
+/** A dependency key named `link` (the npm package), which is not a link. */
+const LINK_KEY = /^\s*'?link'?:(?=\s|$)/;
 
 /**
  * Problems with `link:` versions in a pnpm-lock.yaml's text: a link points at a local directory,
- * which no resolution covers, so it must be another importer (a workspace package) of the lockfile,
- * seen from the importer it is in. Anywhere else (a package, a snapshot, an override) it fails.
+ * which no resolution covers, so it must be another importer of the lockfile, seen from the
+ * importer it is in, and (given `workspacePackages`, the `packages` globs of pnpm-workspace.yaml)
+ * a package the workspace declares, or the root. Only pnpm's own form passes: `version: link:<path>`
+ * alone on its line in `importers`, with no continuation line. Any other `link:` (in a package, a
+ * snapshot or an override, quoted, in a flow mapping) fails, and so does every block scalar
+ * (`|`, `>`), which pnpm does not write and which could hide one.
  * @param {string} text
+ * @param {string[]} [workspacePackages]
  * @returns {string[]}
  */
-export function checkLinks(text) {
+export function checkLinks(text, workspacePackages) {
   const lines = text.split('\n');
   /** The importer each line is in, or null outside the `importers` section. */
   const importerOf = [];
@@ -158,20 +170,55 @@ export function checkLinks(text) {
     }
     importerOf.push(importer);
   }
+  const declared =
+    workspacePackages === undefined
+      ? () => true
+      : workspacePackages.some((g) => !g.startsWith('!'))
+        ? matcher(workspacePackages)
+        : () => false;
+  const indent = (line) => /^ */.exec(line)?.[0].length ?? 0;
   const problems = [];
   for (const [i, line] of lines.entries()) {
     if (/^\s*(#|deprecated:)/.test(line)) continue;
-    for (const [, path = ''] of line.matchAll(LINK)) {
-      const from = importerOf[i];
-      const target = from === null || path.startsWith('/') ? null : posix.join(from, path);
-      if (target === null || !importers.has(target)) {
-        problems.push(
-          `line ${i + 1}: link:${path} is not another workspace package of this lockfile`,
-        );
-      }
+    const at = `line ${i + 1}`;
+    if (/:\s+[|>][-+0-9]*\s*(#.*)?$/.test(line) || /^\s*-\s+[|>][-+0-9]*\s*$/.test(line)) {
+      problems.push(`${at}: a block scalar, which pnpm does not write`);
+      continue;
+    }
+    if (!line.replace(LINK_KEY, '').includes('link:')) continue;
+    const link = CANONICAL_LINK.exec(line);
+    const from = importerOf[i];
+    const next = lines.slice(i + 1).find((l) => l.trim() !== '');
+    const path = link?.[2] ?? '';
+    const target = link && from !== null && !path.startsWith('/') ? posix.join(from, path) : null;
+    if (
+      target === null ||
+      (next !== undefined && indent(next) > (link?.[1]?.length ?? 0)) ||
+      !importers.has(target) ||
+      (target !== '.' && !declared(target))
+    ) {
+      problems.push(`${at}: ${line.trim()} is not a link to another workspace package`);
     }
   }
   return problems;
+}
+
+/**
+ * The `packages` globs of a pnpm-workspace.yaml (its block list, plain or single-quoted items).
+ * @param {string} text
+ * @returns {string[]}
+ */
+export function workspacePackages(text) {
+  const globs = [];
+  let inPackages = false;
+  for (const line of text.split('\n')) {
+    if (/^\S/.test(line)) inPackages = /^packages:\s*$/.test(line);
+    else if (inPackages) {
+      const item = /^\s+-\s+'?([^'#\s]+)'?\s*$/.exec(line)?.[1];
+      if (item !== undefined) globs.push(item);
+    }
+  }
+  return globs;
 }
 
 /**
@@ -310,7 +357,10 @@ export function checkLockfiles(root, packageLocks = []) {
   /** @type {(file: string, problems: string[]) => string[]} */
   const prefixed = (file, problems) => problems.map((p) => `${file} ${p}`);
   const problems = [
-    ...prefixed('pnpm-lock.yaml', checkPnpmLock(read('pnpm-lock.yaml'))),
+    ...prefixed(
+      'pnpm-lock.yaml',
+      checkPnpmLock(read('pnpm-lock.yaml'), workspacePackages(read('pnpm-workspace.yaml'))),
+    ),
     ...packageLocks.flatMap((file) => prefixed(file, checkPackageLock(read(file)))),
     ...prefixed('pnpm-workspace.yaml', checkWorkspace(read('pnpm-workspace.yaml'))),
   ];

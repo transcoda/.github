@@ -210,15 +210,17 @@ export function decide(f) {
 /**
  * What a verdict was read from, apart from the files (a push changes the head): two evaluations
  * with the same key read the same pull request. `unresolved` is CodeRabbit's open thread count,
- * read for an external pull request only (0 otherwise).
+ * read for an external pull request only (0 otherwise); `seenAt` is `headSeenAt` as read (a
+ * reopen keeps the head but starts a new push run).
  */
-export function inputsKey(pr, reviews, unresolved = 0) {
+export function inputsKey(pr, reviews, unresolved = 0, seenAt = null) {
   return JSON.stringify([
     pr.head.sha,
     pr.base?.ref ?? null,
     pr.labels.map((l) => l.name).sort(),
     reviews.map((r) => [r.id ?? null, r.state, r.commit_id]),
     unresolved,
+    seenAt,
   ]);
 }
 

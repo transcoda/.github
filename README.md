@@ -339,8 +339,9 @@ by editing the lockfile:
   tarball on a registry package, and every URL in the file is allowed. It reads the lines as pnpm
   writes them and fails on what it can't read that way (double quotes, backslashes, a
   `resolution` or `tarball` key in any other form).
-  A `link:` version must name another importer of the lockfile (a workspace package), seen from
-  the importer it is in; anywhere else a `link:` fails.
+  A `link:` version, in pnpm's one form (`version: link:<path>` alone on its line, under an
+  importer), must name another importer of the lockfile, seen from the importer it is in, that the
+  `packages` globs of `pnpm-workspace.yaml` declare; any other `link:`, and any block scalar, fails.
 - Each npm `package-lock.json` named in `package-locks`: version 2 or 3, every `resolved` an
   allowed URL, and a registry URL the tarball of that entry's own name and version. A link points
   at a package folder of the lockfile, and an entry of version 2's legacy `dependencies` tree
@@ -395,8 +396,8 @@ requires. Two rules:
 The status names what is missing (`changes .github/workflows/ci.yml: needs the risk-approved
 label`, `external: needs CodeRabbit to review the head commit`), or what passed. Each evaluation
 first marks the status pending, so one that fails half-way never leaves an older success; when the
-pull request (its head, base, labels, reviews or, for an external one, CodeRabbit's open threads)
-changes while it is evaluated, it evaluates again, and after three rounds it fails. When it can't
+pull request (its head, base, labels, reviews, last push or reopen, or, for an external one,
+CodeRabbit's open threads) changes while it is evaluated, it evaluates again, and after three rounds it fails. When it can't
 read the pull request again after posting, it posts a failure on that head. The `evaluate` job runs
 even when `invalidate` failed or was cancelled, and is given its result (`invalidate-result`): it
 then posts a failure instead of a verdict, since the label may still be on after the push.

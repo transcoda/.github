@@ -2,7 +2,13 @@
 // and links and the legacy `dependencies` tree in an npm package-lock.json.
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { checkLinks, checkPackageLock, checkPnpmLock, checkWorkspace } from './check-lockfile.mjs';
+import {
+  checkLinks,
+  checkPackageLock,
+  checkPnpmLock,
+  checkWorkspace,
+  workspacePackages,
+} from './check-lockfile.mjs';
 
 describe('checkWorkspace: quoted or escaped keys', () => {
   it('fails a double quote or backslash outside a comment', () => {
@@ -68,14 +74,17 @@ const LOCK = (...extra) =>
     '    dependencies:',
     '      self:',
     '        specifier: workspace:*',
-    "        version: 'link:.'",
+    '        version: link:.',
     ...extra,
   ].join('\n');
+
+const bad = (line, text) => `line ${line}: ${text} is not a link to another workspace package`;
 
 describe('checkLinks: link: versions in pnpm-lock.yaml', () => {
   it('passes links to other importers, seen from the importer they are in', () => {
     assert.deepEqual(checkLinks(LOCK()), []);
-    assert.deepEqual(checkPnpmLock(LOCK()), []);
+    assert.deepEqual(checkLinks(LOCK(), ['packages/*', 'apps/*']), []);
+    assert.deepEqual(checkPnpmLock(LOCK(), ['packages/*', 'apps/*']), []);
   });
 
   it('fails a link outside the workspace, to a folder that is not an importer, or absolute', () => {
@@ -90,10 +99,43 @@ describe('checkLinks: link: versions in pnpm-lock.yaml', () => {
       '      flow: {specifier: x, version: link:../../apps/x}',
     );
     assert.deepEqual(checkLinks(text), [
-      'line 32: link:../../../outside is not another workspace package of this lockfile',
-      'line 34: link:../web/src is not another workspace package of this lockfile',
-      'line 36: link:/etc is not another workspace package of this lockfile',
-      'line 37: link:../../apps/x is not another workspace package of this lockfile',
+      bad(32, 'version: link:../../../outside'),
+      bad(34, 'version: link:../web/src'),
+      bad(36, 'version: link:/etc'),
+      bad(37, 'flow: {specifier: x, version: link:../../apps/x}'),
+    ]);
+  });
+
+  it('fails an importer that pnpm-workspace.yaml does not declare', () => {
+    // Both links point into packages/shared, which `apps/*` leaves out.
+    assert.deepEqual(checkLinks(LOCK(), ['apps/*']), [
+      bad(23, 'version: link:../../packages/shared'),
+      bad(29, 'version: link:.'),
+    ]);
+    assert.deepEqual(checkLinks(LOCK(), ['packages/*', '!packages/shared']).length, 2);
+    assert.deepEqual(checkLinks(LOCK(), []).length, 2);
+  });
+
+  it("fails every form but pnpm's: quoted, continued, or in a block scalar", () => {
+    const text = LOCK(
+      '      q:',
+      "        version: 'link:../shared extra'",
+      '      cont:',
+      '        version: link:../shared',
+      '          extra',
+      '      block:',
+      '        version: |-',
+      '          link:../../../outside',
+      '      folded:',
+      '        version: >',
+      '          x',
+    );
+    assert.deepEqual(checkLinks(text), [
+      bad(31, "version: 'link:../shared extra'"),
+      bad(33, 'version: link:../shared'),
+      'line 36: a block scalar, which pnpm does not write',
+      bad(37, 'link:../../../outside'),
+      'line 39: a block scalar, which pnpm does not write',
     ]);
   });
 
@@ -109,16 +151,32 @@ describe('checkLinks: link: versions in pnpm-lock.yaml', () => {
       '    dependencies:',
       '      c: link:../c',
     );
-    const problems = checkPnpmLock(text);
-    assert.deepEqual(problems, [
-      'line 32: link:packages/shared is not another workspace package of this lockfile',
-      'line 38: link:../c is not another workspace package of this lockfile',
+    assert.deepEqual(checkPnpmLock(text), [
+      bad(32, 'a: link:packages/shared'),
+      bad(38, 'c: link:../c'),
     ]);
   });
 
   it('leaves a package named link, and a deprecation message, alone', () => {
-    const text = LOCK('', 'snapshots:', '', '  link@1.0.0:', '    deprecated: see link: the docs');
+    const text = LOCK(
+      '',
+      'snapshots:',
+      '',
+      '  link@1.0.0:',
+      '    deprecated: see link: the docs',
+      '  x@1.0.0:',
+      '    dependencies:',
+      '      link: 1.0.0',
+    );
     assert.deepEqual(checkLinks(text), []);
+  });
+});
+
+describe('workspacePackages', () => {
+  it('reads the packages list, plain or single-quoted, and nothing else', () => {
+    const text = "packages:\n  - 'packages/*'\n  - apps/*  \n  # x\nallowBuilds:\n  - nope\n";
+    assert.deepEqual(workspacePackages(text), ['packages/*', 'apps/*']);
+    assert.deepEqual(workspacePackages("packages: ['a/*']\n"), []);
   });
 });
 

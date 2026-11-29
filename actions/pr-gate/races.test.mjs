@@ -176,3 +176,46 @@ describe("CodeRabbit's threads in the freshness key", () => {
     assert.equal(posted.at(-1)?.description, 'external: CodeRabbit has 1 unresolved thread');
   });
 });
+
+describe('a push or reopen during an evaluation', () => {
+  it('evaluates again when a new push run appears, so a failed label removal never passes', async () => {
+    const labelled = pull({ labels: [{ name: 'risk-approved' }] });
+    const pushRun = (at) => ({
+      display_title: 'PR gate #7 reopened',
+      created_at: at,
+      head_sha: HEAD,
+      event: 'pull_request_target',
+      head_repository: { full_name: REPO },
+    });
+    let listings = 0;
+    const gh = fakeGitHub(
+      routes({
+        [`GET ${P}/pulls/7`]: labelled,
+        [`GET ${P}/pulls/7/files?per_page=100`]: [{ filename: '.github/x.yml' }],
+        [`GET ${P}/issues/7/events?per_page=100`]: [
+          {
+            event: 'labeled',
+            created_at: '2026-11-28T10:00:00Z',
+            actor: { login: OWNER, type: 'User' },
+            label: { name: 'risk-approved' },
+          },
+        ],
+        [`GET ${P}/collaborators/${OWNER}/permission`]: { permission: 'admin' },
+        // The first evaluation sees the push before the label; a reopen run appears after it.
+        [RUNS]: () => ({
+          workflow_runs: [
+            pushRun('2026-11-28T09:30:00Z'),
+            ...(listings++ > 0 ? [pushRun('2026-11-28T11:00:00Z')] : []),
+          ],
+        }),
+      }),
+    );
+    await main(env({ action: 'labeled', pull_request: { number: 7 } }), gh.fetch);
+    const posted = statuses(gh.calls);
+    assert.deepEqual(
+      posted.map((s) => s.state),
+      ['pending', 'success', 'pending', 'failure'],
+    );
+    assert.equal(posted.at(-1)?.description, 'risk-approved predates the last push: add it again');
+  });
+});

@@ -190,14 +190,27 @@ async function gate(call, repo, number, config) {
   }
 }
 
-/** The inputs key of the pull request as it is now: its reviews and, when external, its threads. */
+/**
+ * The inputs key of the pull request as it is now: its reviews, its last push (a push or reopen
+ * started meanwhile, whose label removal may have failed, makes an older verdict stale) and, when
+ * external, CodeRabbit's threads.
+ */
 async function currentKey(call, repo, pr, config) {
   const external = authorOf(pr, repo, config.releaseNotesPrefix) === 'external';
-  const [reviews, threads] = await Promise.all([
+  const [reviews, threads, runs] = await Promise.all([
     all(call, `/repos/${repo}/pulls/${pr.number}/reviews`),
     external ? reviewThreads(call, repo, pr.number) : [],
+    pushRuns(call, repo, pr),
   ]);
-  return inputsKey(pr, reviews, unresolvedCodeRabbitThreads(threads));
+  return inputsKey(pr, reviews, unresolvedCodeRabbitThreads(threads), headSeenAt(runs, pr));
+}
+
+/** The pull request's own pr-gate runs: on its head branch, since it was opened. */
+function pushRuns(call, repo, pr) {
+  const query = new URLSearchParams({ event: 'pull_request_target' });
+  if (pr.head.ref) query.set('branch', pr.head.ref);
+  if (pr.created_at) query.set('created', `>=${pr.created_at}`);
+  return allRuns(call, `/repos/${repo}/actions/workflows/${WORKFLOW}/runs?${query}`);
 }
 
 /**
@@ -212,16 +225,13 @@ async function evaluateOnce(call, repo, number, config) {
   }
   const sha = pr.head.sha;
   await postStatus(call, repo, sha, { state: 'pending', description: 'evaluating' });
-  // The pull request's own pr-gate runs: on its head branch, since it was opened.
-  const runsQuery = new URLSearchParams({ event: 'pull_request_target' });
-  if (pr.head.ref) runsQuery.set('branch', pr.head.ref);
-  if (pr.created_at) runsQuery.set('created', `>=${pr.created_at}`);
   const [files, events, reviews, runs] = await Promise.all([
     all(call, `/repos/${repo}/pulls/${number}/files`),
     all(call, `/repos/${repo}/issues/${number}/events`),
     all(call, `/repos/${repo}/pulls/${number}/reviews`),
-    allRuns(call, `/repos/${repo}/actions/workflows/${WORKFLOW}/runs?${runsQuery}`),
+    pushRuns(call, repo, pr),
   ]);
+  const seenAt = headSeenAt(runs, pr);
   const added = labelAdded(pr, events);
   const author = authorOf(pr, repo, config.releaseNotesPrefix);
   // Only an external pull request needs CodeRabbit; its threads cost a GraphQL call per 100.
@@ -234,7 +244,7 @@ async function evaluateOnce(call, repo, number, config) {
       by: added.by,
       maintainer: !added.bot && (await maintainer(call, repo, added.by)),
     },
-    headSeenAt: headSeenAt(runs, pr) ?? new Date().toISOString(),
+    headSeenAt: seenAt ?? new Date().toISOString(),
     author,
     coderabbit: {
       review: coderabbitOnHead(reviews, sha),
@@ -246,7 +256,7 @@ async function evaluateOnce(call, repo, number, config) {
   console.log(`#${number} at ${sha}: ${verdict.state}: ${verdict.description}`);
   console.log(JSON.stringify(facts));
   await postStatus(call, repo, sha, verdict);
-  return { sha, key: inputsKey(pr, reviews, facts.coderabbit.unresolved) };
+  return { sha, key: inputsKey(pr, reviews, facts.coderabbit.unresolved, seenAt) };
 }
 
 /**
