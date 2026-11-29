@@ -6,7 +6,7 @@ one definition:
 - [GitHub Actions](#actions), used as `transcoda/.github/actions/<name>@<sha> # <tag>`;
 - [`@transcoda/dev-config`](#the-dev-config-package), a dev dependency installed from this
   repository by git tag: the Biome and TypeScript bases, the `.changes/` release-note format, and
-  the file-size budget as a command.
+  the file-size budget and lockfile check as commands.
 
 Both come from the same tag. Callers pin actions by commit SHA with the tag in a comment, and the
 package by tag (the lockfile pins its commit); Renovate updates both.
@@ -328,6 +328,130 @@ jobs:
 `edited` runs the check again when screenshots are added to the description; `labeled` and
 `unlabeled` when the label changes. Create the label in the repository first.
 
+### `actions/lockfile`
+
+Fails when a lockfile resolves a package from anywhere but the npm registry and a pinned commit of
+this repository (the dev config package), so a pull request can't swap in a package from elsewhere
+by editing the lockfile:
+
+- `pnpm-lock.yaml`: each `resolution: {...}` is integrity only (the registry), or a git-hosted
+  tarball (`gitHosted: true`) on an allowed URL; no git, directory or `file:` resolutions, no
+  tarball on a registry package, and every URL in the file is allowed. It reads the lines as pnpm
+  writes them and fails on what it can't read that way (double quotes, backslashes, a
+  `resolution` or `tarball` key in any other form).
+- Each npm `package-lock.json` named in `package-locks`: version 2 or 3, every `resolved` an
+  allowed URL, and a registry URL the tarball of that entry's own name and version.
+- `.npmrc` and `pnpm-workspace.yaml`: no registry but the npm registry, and no pnpmfile.
+
+It needs nothing installed, so it runs before `pnpm install`.
+
+| Input | Default | |
+| --- | --- | --- |
+| `package-locks` | `''` | npm `package-lock.json` files to check too, one path per line, relative to `root`. |
+| `root` | `.` | The checkout to check. |
+
+```yaml
+    steps:
+      - uses: actions/checkout@<sha> # v7.0.1
+      - uses: transcoda/.github/actions/lockfile@<sha> # v1.3.0
+        with:
+          package-locks: docker/corepack/package-lock.json # core only
+      - run: pnpm install --frozen-lockfile
+```
+
+The same check runs locally (for `pnpm check`) as the package's `transcoda-check-lockfile`
+command, in the repository root:
+
+```sh
+transcoda-check-lockfile --package-lock docker/corepack/package-lock.json   # core
+transcoda-check-lockfile                                                     # plugins
+transcoda-check-lockfile [--package-lock <file>]... [--] <root>              # another checkout
+```
+
+It exits 0 when every source is allowed, 1 with one line per problem, 2 for bad arguments.
+
+### `actions/pr-gate`
+
+Posts the `pr-gate` commit status on a pull request's head commit, which the branch ruleset
+requires. Two rules:
+
+1. A change to a high-risk path (the `risky` globs) needs the `risk-approved` label, added by a
+   maintainer (write access or more, not an app) after the head commit was pushed to the pull
+   request. Every push, reopen or new base removes the label, so an approved change can't be
+   changed afterwards. A file list cut short (GitHub lists 3000) counts as high-risk.
+2. An external pull request (from a fork, or by anyone but the owner) needs the owner's approving
+   review of its head commit, and CodeRabbit's review of that commit with none of CodeRabbit's
+   review threads left unresolved. Renovate's pull requests (the `renovate[bot]` app, on a branch
+   of the repository) need only the owner's approval, and so do a release workflow's
+   release-notes pull requests (`github-actions[bot]` on a branch of the repository starting with
+   `release-notes-prefix`) where that input is set.
+
+The status names what is missing (`changes .github/workflows/ci.yml: needs the risk-approved
+label`, `external: needs CodeRabbit to review the head commit`), or what passed. Each evaluation
+first marks the status pending, so one that fails half-way never leaves an older success; when the
+pull request changes while it is evaluated, it evaluates again, and after three rounds it fails.
+
+The action runs in a workflow named `pr-gate.yml` with the triggers, `run-name` and jobs below:
+the action finds when the head commit was pushed from that workflow's run titles
+(`PR gate #<number> synchronize`). `pull_request_target` and `workflow_run` run the default
+branch's copy of the workflow, and the action reads the pull request only through the API: never
+check out or run the pull request's code in it. A pull request that changes `pr-gate.yml` is
+evaluated by the old copy until it merges.
+
+| Input | Default | |
+| --- | --- | --- |
+| `step` | required | `invalidate` (remove the label after a push) or `evaluate` (post the status). |
+| `risky` | `''` | High-risk paths, one glob per line (the `file-size` syntax: `**`, `*`, `?`, `{a,b}`, `!` excludes, `#` comments). Needed to evaluate; none fails the run. |
+| `release-notes-prefix` | `''` | The branch prefix of release-notes pull requests; empty for none. |
+| `pr` | `${{ github.event.inputs.pr }}` | The pull request of a run by hand. |
+| `token` | `${{ github.token }}` | `invalidate` needs `pull-requests: write`, `issues: read`, `actions: read`; `evaluate` needs `pull-requests: read`, `issues: read`, `actions: read`, `statuses: write`. |
+
+A `PR review` workflow (`pr-review.yml`, on `pull_request_review`, no permissions, one `echo`
+step) starts the evaluation after a review through `workflow_run`. This repository's own
+[`pr-gate.yml`](.github/workflows/pr-gate.yml) and `pr-review.yml` are the pattern; another
+repository uses `transcoda/.github/actions/pr-gate@<sha> # v1.3.0` in both jobs instead of the
+checkout and `./actions/pr-gate`. Core's `evaluate` step:
+
+```yaml
+      - uses: transcoda/.github/actions/pr-gate@<sha> # v1.3.0
+        with:
+          step: evaluate
+          risky: |
+            # CI, dependencies and package-manager settings
+            .github/**
+            scripts/**
+            **/package.json
+            pnpm-lock.yaml
+            pnpm-workspace.yaml
+            **/.npmrc
+            .node-version
+            renovate.json
+            .coderabbit.{yaml,yml}
+            # Tool configs that run as code (vite, vitest, playwright, tsdown) or steer one
+            **/?*.config.?*
+            # What coding agents and editors read and run: instructions, settings, MCP servers, tasks
+            **/{AGENTS,CLAUDE}.md
+            **/.{claude,vscode,cursor,devcontainer}/**
+            **/.mcp.json
+            # Git attributes (filters, diff and merge drivers) and submodules (code from elsewhere)
+            **/.git{attributes,modules}
+            # Docker images and the browser tests' container
+            docker/**
+            **/Dockerfile*
+            **/.dockerignore
+            e2e/**
+            # The plugin trust chain: pinned keys, signature, catalog and blocklist checks
+            apps/server/src/platform/official-plugins.ts
+            **/signing-keys*
+            apps/server/src/plugins/trust/**
+```
+
+The plugins repository passes the same list without the Docker, browser-test and trust-chain
+lines, plus `catalog/**`, and `release-notes-prefix: release-notes/`. Both lists are in
+`actions/pr-gate/fixture-lists.mjs`, where `equivalence.test.mjs` holds them to the regular
+expressions each repository's own copy of the gate used (`scripts/pr-gate.ts` and
+`scripts/pr-gate.mjs`): the same paths are high-risk, so the same statuses come out.
+
 ## The dev config package
 
 `@transcoda/dev-config` is this repository, installed as a git dependency (it is not on npm):
@@ -476,6 +600,10 @@ pnpm check   # Biome with this repository's own base config, then every test (no
 Tests sit next to the code as `*.test.mjs` and use `node:test`. The code is plain `.mjs` with JSDoc
 types: Node does not strip types from files under `node_modules`, so the package can't ship `.ts`,
 and the actions run on the runner's Node without a build.
+
+The actions run in the other repositories' CI, so pull requests here get the same `pr-gate` as
+theirs ([`pr-gate.yml`](.github/workflows/pr-gate.yml)), with every path but `README.md` and
+`LICENSE` high-risk: a change needs the `risk-approved` label after its last push.
 
 To release: set `version` in `package.json`, merge, tag `vX.Y.Z` on `main`, then let Renovate
 update the callers.
