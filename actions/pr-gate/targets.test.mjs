@@ -101,4 +101,9 @@ describe('inputsKey', () => {
     );
     assert.notEqual(inputsKey(pr, [{ ...approval, state: 'DISMISSED' }]), key);
   });
+
+  it("changes with the count of CodeRabbit's open threads", () => {
+    assert.equal(inputsKey(pr, reviews, 0), inputsKey(pr, reviews));
+    assert.notEqual(inputsKey(pr, reviews, 1), inputsKey(pr, reviews));
+  });
 });

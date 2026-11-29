@@ -8,20 +8,23 @@
 //   tarball on a registry package, and every URL in the file is allowed.
 //   The check reads the lines as pnpm writes them and fails on what it cannot read that way:
 //   double quotes or backslashes (quoted or escaped keys), a `resolution` or `tarball` key in
-//   any other form.
+//   any other form. A `link:` version must name another importer of the lockfile (a workspace
+//   package), seen from the importer it is in.
 // - Each npm package-lock.json named with --package-lock (core's docker/corepack one): a version 2
 //   or 3 lockfile whose every `resolved` is an allowed URL, and a registry URL is the tarball of
-//   that entry's own name and version.
+//   that entry's own name and version; a link points at a package folder inside the lockfile, and
+//   an entry of version 2's legacy `dependencies` tree without `resolved` has a plain version.
 // - .npmrc and pnpm-workspace.yaml: no registry other than the npm registry (an integrity-only
 //   resolution is fetched from whatever registry is configured), and no pnpmfile (it could
-//   rewrite what gets installed).
+//   rewrite what gets installed). pnpm-workspace.yaml may hold no double quotes or backslashes
+//   (outside comments), so no quoted or escaped key hides a registry or pnpmfile.
 // It has no dependencies, so CI runs it before `pnpm install` (action.yml) as well as in a
 // repository's own `pnpm check` (the @transcoda/dev-config bin):
 //   transcoda-check-lockfile [--package-lock <file>]... [<root>]
 // <root> is the checkout to check (default: the current directory); --package-lock paths are
 // relative to it. Exits 0 when fine, 1 with one line per problem, 2 for bad arguments.
 import { existsSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, posix, resolve } from 'node:path';
 import { isMain } from '../../lib/main.mjs';
 
 const REGISTRY = 'https://registry.npmjs.org/';
@@ -118,6 +121,56 @@ export function checkPnpmLock(text) {
     }
     if (!fields.has('integrity')) problems.push(`${at}: resolution has no integrity hash`);
   }
+  problems.push(...checkLinks(text));
+  return problems.sort((a, b) => lineOf(a) - lineOf(b));
+}
+
+/** @param {string} problem */
+const lineOf = (problem) => Number(/^line (\d+)/.exec(problem)?.[1] ?? 0);
+
+/** A value `link:<path>` after a key or a list dash, plain or in single quotes. */
+const LINK = /(?:^\s*-|:)\s+'?link:([^\s,}']*)/g;
+
+/**
+ * Problems with `link:` versions in a pnpm-lock.yaml's text: a link points at a local directory,
+ * which no resolution covers, so it must be another importer (a workspace package) of the lockfile,
+ * seen from the importer it is in. Anywhere else (a package, a snapshot, an override) it fails.
+ * @param {string} text
+ * @returns {string[]}
+ */
+export function checkLinks(text) {
+  const lines = text.split('\n');
+  /** The importer each line is in, or null outside the `importers` section. */
+  const importerOf = [];
+  const importers = new Set();
+  let section = '';
+  let importer = null;
+  for (const line of lines) {
+    if (/^\S/.test(line)) {
+      section = line;
+      importer = null;
+    } else if (section === 'importers:') {
+      const key = /^ {2}([^\s'#][^:]*|'[^']*'):\s*$/.exec(line)?.[1];
+      if (key !== undefined) {
+        importer = posix.normalize(key.replace(/^'(.*)'$/, '$1'));
+        importers.add(importer);
+      }
+    }
+    importerOf.push(importer);
+  }
+  const problems = [];
+  for (const [i, line] of lines.entries()) {
+    if (/^\s*(#|deprecated:)/.test(line)) continue;
+    for (const [, path = ''] of line.matchAll(LINK)) {
+      const from = importerOf[i];
+      const target = from === null || path.startsWith('/') ? null : posix.join(from, path);
+      if (target === null || !importers.has(target)) {
+        problems.push(
+          `line ${i + 1}: link:${path} is not another workspace package of this lockfile`,
+        );
+      }
+    }
+  }
   return problems;
 }
 
@@ -158,11 +211,30 @@ export function checkPackageLock(text) {
   }
   /** @type {string[]} */
   const problems = [];
-  /** @type {(path: string, name: string, entry: LockEntry, required: boolean) => void} */
-  const check = (path, name, entry, required) => {
-    if (entry.link) return;
+  const packages = lock.packages;
+  /** @type {(path: string, name: string, entry: LockEntry, legacy: boolean) => void} */
+  const check = (path, name, entry, legacy) => {
+    // A link (packages only) points at a package folder of this lockfile: not outside it.
+    if (entry.link && !legacy) {
+      const target = entry.resolved;
+      if (
+        typeof target !== 'string' ||
+        target === '' ||
+        target.startsWith('/') ||
+        target.split('/').includes('..') ||
+        !Object.hasOwn(packages, target)
+      ) {
+        problems.push(`${path}: link to ${target} is not a package folder of this lockfile`);
+      }
+      return;
+    }
     if (entry.resolved === undefined) {
-      if (required) problems.push(`${path}: no resolved URL`);
+      // The legacy tree leaves `resolved` out of bundled packages; their version is then a plain
+      // registry version, never a `file:` or `link:` path.
+      if (!legacy) problems.push(`${path}: no resolved URL`);
+      else if (registryTarball(name, entry.version) === undefined) {
+        problems.push(`${path}: version ${entry.version} is not a plain registry version`);
+      }
     } else if (!allowedUrl(entry.resolved)) {
       problems.push(`${path}: resolved ${entry.resolved} is not on an allowed host`);
     } else if (entry.resolved.startsWith(REGISTRY)) {
@@ -176,13 +248,13 @@ export function checkPackageLock(text) {
   };
   for (const [path, entry] of Object.entries(lock.packages)) {
     // The name is the folder after the last node_modules/, or `name` for an alias.
-    if (path !== '') check(path, entry.name ?? path.replace(/^.*node_modules\//, ''), entry, true);
+    if (path !== '') check(path, entry.name ?? path.replace(/^.*node_modules\//, ''), entry, false);
   }
   // Version 2 also keeps the old `dependencies` tree, which older npm reads.
   /** @type {(deps: Record<string, LockEntry> | undefined, at: string) => void} */
   const walk = (deps, at) => {
     for (const [name, entry] of Object.entries(deps ?? {})) {
-      check(`${at}${name}`, name, entry, false);
+      check(`${at}${name}`, name, entry, true);
       walk(entry.dependencies, `${at}${name} > `);
     }
   };
@@ -208,18 +280,22 @@ export function checkNpmrc(text) {
 }
 
 /**
- * Problems in a pnpm-workspace.yaml's text: registries and pnpmfiles are set nowhere.
+ * Problems in a pnpm-workspace.yaml's text: registries and pnpmfiles are set nowhere, and no line
+ * but a comment holds a double quote or backslash, so a quoted or escaped key (`"regi\x73try"`)
+ * can't hide one.
  * @param {string} text
  * @returns {string[]}
  */
 export function checkWorkspace(text) {
-  return text
-    .split('\n')
-    .flatMap((line, i) =>
-      /registr|pnpmfile/i.test(line)
-        ? [`line ${i + 1}: ${line.trim()} (registries and pnpmfiles are not allowed)`]
-        : [],
-    );
+  return text.split('\n').flatMap((line, i) => {
+    if (/registr|pnpmfile/i.test(line)) {
+      return [`line ${i + 1}: ${line.trim()} (registries and pnpmfiles are not allowed)`];
+    }
+    if (/["\\]/.test(line) && !/^\s*#/.test(line)) {
+      return [`line ${i + 1}: double quote or backslash (use plain or single-quoted text)`];
+    }
+    return [];
+  });
 }
 
 /**

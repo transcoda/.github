@@ -74,10 +74,12 @@ jobs:
   # One evaluation at a time per pull request, so an older one can never post its status after a
   # newer one. A newer pending evaluation may replace an older pending one: it reads everything
   # afresh, later.
+  # It runs even when `invalidate` failed or was cancelled, and then posts a failure instead of a
+  # verdict: skipping it would leave an earlier success on a reopened, unchanged head.
   evaluate:
     needs: invalidate
     if: >-
-      always() && needs.invalidate.result != 'failure' && needs.invalidate.result != 'cancelled' &&
+      always() &&
       (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') &&
       (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request_review')
     concurrency:
@@ -103,6 +105,7 @@ jobs:
       - uses: ./actions/pr-gate
         with:
           step: evaluate
+          invalidate-result: ${{ needs.invalidate.result }}
           risky: |
             **
             !README.md

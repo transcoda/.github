@@ -339,9 +339,15 @@ by editing the lockfile:
   tarball on a registry package, and every URL in the file is allowed. It reads the lines as pnpm
   writes them and fails on what it can't read that way (double quotes, backslashes, a
   `resolution` or `tarball` key in any other form).
+  A `link:` version must name another importer of the lockfile (a workspace package), seen from
+  the importer it is in; anywhere else a `link:` fails.
 - Each npm `package-lock.json` named in `package-locks`: version 2 or 3, every `resolved` an
-  allowed URL, and a registry URL the tarball of that entry's own name and version.
-- `.npmrc` and `pnpm-workspace.yaml`: no registry but the npm registry, and no pnpmfile.
+  allowed URL, and a registry URL the tarball of that entry's own name and version. A link points
+  at a package folder of the lockfile, and an entry of version 2's legacy `dependencies` tree
+  without `resolved` has a plain registry version (no `file:` or `link:`).
+- `.npmrc` and `pnpm-workspace.yaml`: no registry but the npm registry, and no pnpmfile; no line of
+  `pnpm-workspace.yaml` but a comment holds a double quote or backslash, so a quoted or escaped key
+  can't hide one.
 
 It needs nothing installed, so it runs before `pnpm install`.
 
@@ -353,7 +359,7 @@ It needs nothing installed, so it runs before `pnpm install`.
 ```yaml
     steps:
       - uses: actions/checkout@<sha> # v7.0.1
-      - uses: transcoda/.github/actions/lockfile@<sha> # v1.3.0
+      - uses: transcoda/.github/actions/lockfile@<sha> # v1.3.1
         with:
           package-locks: docker/corepack/package-lock.json # core only
       - run: pnpm install --frozen-lockfile
@@ -389,7 +395,11 @@ requires. Two rules:
 The status names what is missing (`changes .github/workflows/ci.yml: needs the risk-approved
 label`, `external: needs CodeRabbit to review the head commit`), or what passed. Each evaluation
 first marks the status pending, so one that fails half-way never leaves an older success; when the
-pull request changes while it is evaluated, it evaluates again, and after three rounds it fails.
+pull request (its head, base, labels, reviews or, for an external one, CodeRabbit's open threads)
+changes while it is evaluated, it evaluates again, and after three rounds it fails. When it can't
+read the pull request again after posting, it posts a failure on that head. The `evaluate` job runs
+even when `invalidate` failed or was cancelled, and is given its result (`invalidate-result`): it
+then posts a failure instead of a verdict, since the label may still be on after the push.
 
 The action runs in a workflow named `pr-gate.yml` with the triggers, `run-name` and jobs below:
 the action finds when the head commit was pushed from that workflow's run titles
@@ -402,6 +412,7 @@ evaluated by the old copy until it merges.
 | --- | --- | --- |
 | `step` | required | `invalidate` (remove the label after a push) or `evaluate` (post the status). |
 | `risky` | `''` | High-risk paths, one glob per line (the `file-size` syntax: `**`, `*`, `?`, `{a,b}`, `!` excludes, `#` comments). Needed to evaluate; none fails the run. |
+| `invalidate-result` | `''` | The `evaluate` step's `${{ needs.invalidate.result }}`; `failure` or `cancelled` posts a failure on the head. |
 | `release-notes-prefix` | `''` | The branch prefix of release-notes pull requests; empty for none. |
 | `pr` | `${{ github.event.inputs.pr }}` | The pull request of a run by hand. |
 | `token` | `${{ github.token }}` | `invalidate` needs `pull-requests: write`, `issues: read`, `actions: read`; `evaluate` needs `pull-requests: read`, `issues: read`, `actions: read`, `statuses: write`. |
@@ -409,13 +420,14 @@ evaluated by the old copy until it merges.
 A `PR review` workflow (`pr-review.yml`, on `pull_request_review`, no permissions, one `echo`
 step) starts the evaluation after a review through `workflow_run`. This repository's own
 [`pr-gate.yml`](.github/workflows/pr-gate.yml) and `pr-review.yml` are the pattern; another
-repository uses `transcoda/.github/actions/pr-gate@<sha> # v1.3.0` in both jobs instead of the
+repository uses `transcoda/.github/actions/pr-gate@<sha> # v1.3.1` in both jobs instead of the
 checkout and `./actions/pr-gate`. Core's `evaluate` step:
 
 ```yaml
-      - uses: transcoda/.github/actions/pr-gate@<sha> # v1.3.0
+      - uses: transcoda/.github/actions/pr-gate@<sha> # v1.3.1
         with:
           step: evaluate
+          invalidate-result: ${{ needs.invalidate.result }}
           risky: |
             # CI, dependencies and package-manager settings
             .github/**
