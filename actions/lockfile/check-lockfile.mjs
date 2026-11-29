@@ -34,6 +34,43 @@ const RESOLUTION_FIELDS = ['integrity', 'tarball', 'gitHosted'];
 /** @param {string} url */
 export const allowedUrl = (url) => ALLOWED_URLS.some((re) => re.test(url));
 
+const SCHEME = /[a-z0-9+.-]/i;
+const LETTER = /[a-z]/i;
+const URL_END = /[\s,}']/;
+
+/**
+ * The URLs in a line: what `line.matchAll(/[a-z][a-z0-9+.-]*:\/\/[^\s,}']+/gi)` finds, in one pass
+ * (that expression takes quadratic time on a long run of scheme characters without `://`).
+ * A URL is a scheme (a letter, then letters, digits, `+`, `.` or `-`), `://`, and everything up to
+ * a space, comma, `}` or `'`; the scheme starts at the first letter of its run of scheme characters.
+ * @param {string} line
+ * @returns {string[]}
+ */
+export function urlsIn(line) {
+  const urls = [];
+  let i = 0;
+  while (i < line.length) {
+    if (!SCHEME.test(line.charAt(i))) {
+      i++;
+      continue;
+    }
+    // A run of scheme characters [start, end): a URL when `://` and at least one more character
+    // follow it and the run has a letter, where the scheme starts.
+    const start = i;
+    while (i < line.length && SCHEME.test(line.charAt(i))) i++;
+    const end = i;
+    if (!line.startsWith('://', end)) continue;
+    let rest = end + 3;
+    while (rest < line.length && !URL_END.test(line.charAt(rest))) rest++;
+    let from = start;
+    while (from < end && !LETTER.test(line.charAt(from))) from++;
+    if (rest === end + 3 || from === end) continue;
+    urls.push(line.slice(from, rest));
+    i = rest;
+  }
+  return urls;
+}
+
 /**
  * Problems in a pnpm-lock.yaml's text, each prefixed with its line number.
  * @param {string} text
@@ -49,7 +86,7 @@ export function checkPnpmLock(text) {
     }
     // A deprecation message is text pnpm shows, not a source; any other URL must be allowed.
     if (!/^\s*deprecated:/.test(line)) {
-      for (const [url] of line.matchAll(/[a-z][a-z0-9+.-]*:\/\/[^\s,}']+/gi)) {
+      for (const url of urlsIn(line)) {
         if (!allowedUrl(url)) problems.push(`${at}: ${url} is not on an allowed host`);
       }
     }
