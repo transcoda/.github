@@ -26,7 +26,8 @@
     "lib/glob.mjs",
     "lib/main.mjs",
     "actions/file-size/file-size.mjs",
-    "actions/lockfile/check-lockfile.mjs"
+    "actions/lockfile/check-lockfile.mjs",
+    "actions/lockfile/links.mjs"
   ],
   "scripts": {
     "lint": "biome check .",
