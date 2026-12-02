@@ -7,13 +7,16 @@ run-name: >-
   ${{ github.event_name == 'pull_request_target'
   && format('PR gate #{0} {1}', github.event.pull_request.number,
   github.event.action == 'edited' && github.event.changes.base && 'base' || github.event.action)
-  || github.event_name == 'workflow_run' && 'PR gate after a review'
+  || github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request_review'
+  && 'PR gate after a review'
+  || github.event_name == 'workflow_run' && 'PR gate after CI'
   || 'PR gate by hand' }}
 
 # Posts the `pr-gate` commit status on a pull request's head commit (actions/pr-gate, as the
 # other repositories run it): a high-risk path needs the `risk-approved` label, added after the
 # last push, and an external pull request needs CodeRabbit's and the owner's approval on its head
-# commit. This repository's actions and config run in the other repositories' CI, so every path but
+# commit. It stays pending until CI's `check` job has finished on the head commit, and fails if it
+# failed. This repository's actions and config run in the other repositories' CI, so every path but
 # the README and the licence is high-risk.
 #
 # pull_request_target and workflow_run run main's copy of this file and of the action, never the
@@ -25,9 +28,11 @@ run-name: >-
 on:
   pull_request_target:
     types: [opened, reopened, synchronize, edited, labeled, unlabeled, ready_for_review]
-  # A review was submitted, edited or dismissed (pr-review.yml records it with no permissions).
+  # A review was submitted, edited or dismissed (pr-review.yml records it with no permissions), or
+  # CI finished on a pull request, a re-run included: the gate waits for its jobs. workflow_run
+  # gives only the head commit; the action reads the rest through the API.
   workflow_run:
-    workflows: [PR review]
+    workflows: [PR review, CI]
     types: [completed]
   # Re-evaluate one pull request by hand, from main only.
   workflow_dispatch:
@@ -81,7 +86,8 @@ jobs:
     if: >-
       always() &&
       (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') &&
-      (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request_review')
+      (github.event_name != 'workflow_run' ||
+      contains(fromJSON('["pull_request_review", "pull_request"]'), github.event.workflow_run.event))
     concurrency:
       group: pr-gate-${{ github.event.pull_request.number || github.event.workflow_run.head_sha || inputs.pr }}
       cancel-in-progress: false
@@ -96,6 +102,8 @@ jobs:
       issues: read
       # Read this workflow's runs for the pull request: when its head commit was pushed.
       actions: read
+      # Read the head commit's check runs: the jobs the gate waits for.
+      checks: read
       statuses: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -106,6 +114,8 @@ jobs:
         with:
           step: evaluate
           invalidate-result: ${{ needs.invalidate.result }}
+          # ci.yml's job; CI is in this workflow's workflow_run list, so it re-evaluates when it ends.
+          required-checks: check
           risky: |
             **
             !README.md

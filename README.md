@@ -360,7 +360,7 @@ It needs nothing installed, so it runs before `pnpm install`.
 ```yaml
     steps:
       - uses: actions/checkout@<sha> # v7.0.1
-      - uses: transcoda/.github/actions/lockfile@<sha> # v1.3.1
+      - uses: transcoda/.github/actions/lockfile@<sha> # v1.4.0
         with:
           package-locks: docker/corepack/package-lock.json # core only
       - run: pnpm install --frozen-lockfile
@@ -380,7 +380,7 @@ It exits 0 when every source is allowed, 1 with one line per problem, 2 for bad 
 ### `actions/pr-gate`
 
 Posts the `pr-gate` commit status on a pull request's head commit, which the branch ruleset
-requires. Two rules:
+requires. Three rules:
 
 1. A change to a high-risk path (the `risky` globs) needs the `risk-approved` label, added by a
    maintainer (write access or more, not an app) after the head commit was pushed to the pull
@@ -392,12 +392,22 @@ requires. Two rules:
    of the repository) need only the owner's approval, and so do a release workflow's
    release-notes pull requests (`github-actions[bot]` on a branch of the repository starting with
    `release-notes-prefix`) where that input is set.
+3. The check runs named in `required-checks` (a job's check-run name, such as `check` or `e2e`)
+   have finished and passed on the head commit. Until each has, the status is pending (`waiting
+   for check, e2e`); a run that failed, was cancelled, timed out or needs approval fails it
+   (`failed: e2e (failure)`). A job skipped by its `if:` reports `skipped` and passes, so to leave
+   a required job out of some pull requests, skip it with a job-level `if:`. A workflow-level
+   `paths:` filter starts no run at all, which the gate can't tell from one not started yet: name
+   such a workflow's jobs in `path-filtered-checks` instead, where an absent run doesn't apply and
+   a present one must pass. Only GitHub Actions' check runs count, and of several with one name
+   the newest, so a re-run that passes clears the failure without a new push. With neither input
+   set, the status doesn't wait for CI.
 
 The status names what is missing (`changes .github/workflows/ci.yml: needs the risk-approved
 label`, `external: needs CodeRabbit to review the head commit`), or what passed. Each evaluation
 first marks the status pending, so one that fails half-way never leaves an older success; when the
-pull request (its head, base, labels, reviews, last push or reopen, or, for an external one,
-CodeRabbit's open threads) changes while it is evaluated, it evaluates again, and after three rounds it fails. When it can't
+pull request (its head, base, labels, reviews, last push or reopen, the named check runs, or, for an
+external one, CodeRabbit's open threads) changes while it is evaluated, it evaluates again, and after three rounds it fails. When it can't
 read the pull request again after posting, it posts a failure on that head. The `evaluate` job runs
 even when `invalidate` failed or was cancelled, and is given its result (`invalidate-result`): it
 then posts a failure instead of a verdict, since the label may still be on after the push.
@@ -415,20 +425,30 @@ evaluated by the old copy until it merges.
 | `risky` | `''` | High-risk paths, one glob per line (the `file-size` syntax: `**`, `*`, `?`, `{a,b}`, `!` excludes, `#` comments). Needed to evaluate; none fails the run. |
 | `invalidate-result` | `''` | The `evaluate` step's `${{ needs.invalidate.result }}`; `failure` or `cancelled` posts a failure on the head. |
 | `release-notes-prefix` | `''` | The branch prefix of release-notes pull requests; empty for none. |
+| `required-checks` | `''` | Check-run names, one per line, that must finish and pass on the head (rule 3); empty for none. |
+| `path-filtered-checks` | `''` | Check-run names of a workflow with a `paths:` filter: absent, they don't apply; present, they must pass. |
 | `pr` | `${{ github.event.inputs.pr }}` | The pull request of a run by hand. |
-| `token` | `${{ github.token }}` | `invalidate` needs `pull-requests: write`, `issues: read`, `actions: read`; `evaluate` needs `pull-requests: read`, `issues: read`, `actions: read`, `statuses: write`. |
+| `token` | `${{ github.token }}` | `invalidate` needs `pull-requests: write`, `issues: read`, `actions: read`; `evaluate` needs `pull-requests: read`, `issues: read`, `actions: read`, `statuses: write`, and `checks: read` with `required-checks` or `path-filtered-checks`. |
 
 A `PR review` workflow (`pr-review.yml`, on `pull_request_review`, no permissions, one `echo`
-step) starts the evaluation after a review through `workflow_run`. This repository's own
+step) starts the evaluation after a review through `workflow_run`. The same trigger names each
+workflow whose jobs are in `required-checks` or `path-filtered-checks` (`workflows: [PR review, CI]`),
+and the `evaluate` job's condition lets through its `pull_request` runs, so the gate evaluates
+again when that workflow ends, a re-run included. `workflow_run` hands over only the head commit:
+the action evaluates every open pull request with that head, reading everything through the API. This repository's own
 [`pr-gate.yml`](.github/workflows/pr-gate.yml) and `pr-review.yml` are the pattern; another
-repository uses `transcoda/.github/actions/pr-gate@<sha> # v1.3.1` in both jobs instead of the
+repository uses `transcoda/.github/actions/pr-gate@<sha> # v1.4.0` in both jobs instead of the
 checkout and `./actions/pr-gate`. Core's `evaluate` step:
 
 ```yaml
-      - uses: transcoda/.github/actions/pr-gate@<sha> # v1.3.1
+      - uses: transcoda/.github/actions/pr-gate@<sha> # v1.4.0
         with:
           step: evaluate
           invalidate-result: ${{ needs.invalidate.result }}
+          # ci.yml's jobs; CI is in the workflow_run trigger.
+          required-checks: |
+            check
+            e2e
           risky: |
             # CI, dependencies and package-manager settings
             .github/**
@@ -460,7 +480,8 @@ checkout and `./actions/pr-gate`. Core's `evaluate` step:
 ```
 
 The plugins repository passes the same list without the Docker, browser-test and trust-chain
-lines, plus `catalog/**`, and `release-notes-prefix: release-notes/`. Both lists are in
+lines, plus `catalog/**`, `release-notes-prefix: release-notes/` and `required-checks: ci-ok`
+(its CI's one job over the matrix). Both lists are in
 `actions/pr-gate/fixture-lists.mjs`, where `equivalence.test.mjs` holds them to the regular
 expressions each repository's own copy of the gate used (`scripts/pr-gate.ts` and
 `scripts/pr-gate.mjs`): the same paths are high-risk, so the same statuses come out.
@@ -616,7 +637,8 @@ and the actions run on the runner's Node without a build.
 
 The actions run in the other repositories' CI, so pull requests here get the same `pr-gate` as
 theirs ([`pr-gate.yml`](.github/workflows/pr-gate.yml)), with every path but `README.md` and
-`LICENSE` high-risk: a change needs the `risk-approved` label after its last push.
+`LICENSE` high-risk: a change needs the `risk-approved` label after its last push, and CI's `check`
+job must pass on the head.
 
 To release: set `version` in `package.json`, merge, tag `vX.Y.Z` on `main`, then let Renovate
 update the callers.

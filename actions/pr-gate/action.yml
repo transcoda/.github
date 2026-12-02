@@ -1,5 +1,5 @@
 name: PR gate
-description: Posts the pr-gate commit status (a high-risk path needs the risk-approved label added after the last push; an external pull request needs CodeRabbit's review and the owner's approval of its head), or removes the label after a push.
+description: Posts the pr-gate commit status (a high-risk path needs the risk-approved label added after the last push; an external pull request needs CodeRabbit's review and the owner's approval of its head; the named check runs must pass on the head), or removes the label after a push.
 inputs:
   step:
     description: '`invalidate` (remove the label after a push; the pr-gate.yml job of that name) or `evaluate` (post the status).'
@@ -9,6 +9,12 @@ inputs:
     default: ''
   release-notes-prefix:
     description: Branch prefix of a release workflow's release-notes pull requests (github-actions[bot] on a branch of this repository), which need only the owner's approval. Empty for none.
+    default: ''
+  required-checks:
+    description: "Check-run names (a job's name), one per line, that must finish and pass on the head commit before the status is a success: pending until then, a failure if one fails, is cancelled or times out. A job skipped by its `if:` passes. Empty: the status doesn't wait for CI."
+    default: ''
+  path-filtered-checks:
+    description: Check-run names, one per line, of a workflow with a `paths:` filter, which never starts for a pull request outside its paths. Absent on the head, they don't apply; present, they must pass like `required-checks`.
     default: ''
   invalidate-result:
     description: "The evaluate step's `needs.invalidate.result`: on `failure` or `cancelled` it posts a failure on the head instead of a verdict (the label may still be on after a push)."
@@ -29,6 +35,8 @@ runs:
         GATE_STEP: ${{ inputs.step }}
         RISKY: ${{ inputs.risky }}
         RELEASE_NOTES_PREFIX: ${{ inputs.release-notes-prefix }}
+        REQUIRED_CHECKS: ${{ inputs.required-checks }}
+        PATH_FILTERED_CHECKS: ${{ inputs.path-filtered-checks }}
         PR_NUMBER: ${{ inputs.pr }}
         INVALIDATE_RESULT: ${{ inputs.invalidate-result }}
       run: node "$GITHUB_ACTION_PATH/pr-gate.mjs"
