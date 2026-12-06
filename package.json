@@ -5,7 +5,7 @@
   "type": "module",
   "license": "GPL-3.0-only",
   "description": "Shared dev config for the transcoda repositories: Biome and TypeScript bases, the .changes release-note format, the file-size budget and the lockfile check.",
-  "packageManager": "pnpm@12.23.0",
+  "packageManager": "pnpm@12.26.0",
   "exports": {
     "./biome": "./biome/base.json",
     "./biome/*.grit": "./biome/*.grit",
