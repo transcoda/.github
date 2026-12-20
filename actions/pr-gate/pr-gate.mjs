@@ -5,11 +5,13 @@
 //   node pr-gate.mjs
 // Env: GITHUB_TOKEN, GITHUB_REPOSITORY, GITHUB_EVENT_NAME, GITHUB_EVENT_PATH, GITHUB_RUN_ID (set by
 // Actions); GATE_STEP (`invalidate` or `evaluate`), RISKY (the high-risk path globs, one per line;
-// needed to evaluate), RELEASE_NOTES_PREFIX (empty: no release-notes authors), PR_NUMBER (a run by
-// hand), INVALIDATE_RESULT (the `invalidate` job's result, for the evaluate step).
+// needed to evaluate), RELEASE_NOTES_PREFIX (empty: no release-notes authors), REQUIRED_CHECKS and
+// PATH_FILTERED_CHECKS (check-run names, one per line, that must pass on the head; checks.mjs),
+// PR_NUMBER (a run by hand), INVALIDATE_RESULT (the `invalidate` job's result, for the evaluate step).
 import { readFileSync } from 'node:fs';
 import { matcher } from '../../lib/glob.mjs';
 import { isMain } from '../../lib/main.mjs';
+import { checkNames, checkResults, checksKey, headCheckRuns } from './checks.mjs';
 import {
   approvedOnHead,
   authorOf,
@@ -30,7 +32,8 @@ import {
 
 const MAINTAINER_PERMISSIONS = ['admin', 'maintain', 'write'];
 
-/** @typedef {{ isRisky: (path: string) => boolean, releaseNotesPrefix: string }} Config */
+/** @typedef {{ isRisky: (path: string) => boolean, releaseNotesPrefix: string,
+ *   requiredChecks: string[], pathFilteredChecks: string[] }} Config */
 
 /** A caller of the REST and GraphQL API with the token; `fetchImpl` is replaced in tests. */
 export function api(token, fetchImpl = globalThis.fetch) {
@@ -157,10 +160,10 @@ async function postStatus(call, repo, sha, verdict) {
  * pending, so an evaluation that fails half-way leaves a blocking status, never an earlier success.
  */
 async function gate(call, repo, number, config) {
-  // An evaluation started by a review queues by head commit, not by pull request, so it can run
-  // beside one started by the pull request and post after it. After posting, each reads the pull
-  // request again: if its head, base, labels, reviews or CodeRabbit's open threads moved while it
-  // worked, it evaluates again, so the last status posted is never from older inputs.
+  // An evaluation started by a review or a finished workflow queues by head commit, not by pull
+  // request, so it can run beside one started by the pull request and post after it. After posting,
+  // each reads the pull request again: if its head, base, labels, reviews, CodeRabbit's open
+  // threads or the named check runs moved while it worked, it evaluates again, so the last status posted is never from older inputs.
   for (let round = 1; ; round++) {
     const seen = await evaluateOnce(call, repo, number, config);
     if (seen === undefined) return;
@@ -197,12 +200,27 @@ async function gate(call, repo, number, config) {
  */
 async function currentKey(call, repo, pr, config) {
   const external = authorOf(pr, repo, config.releaseNotesPrefix) === 'external';
-  const [reviews, threads, runs] = await Promise.all([
+  const [reviews, threads, runs, checks] = await Promise.all([
     all(call, `/repos/${repo}/pulls/${pr.number}/reviews`),
     external ? reviewThreads(call, repo, pr.number) : [],
     pushRuns(call, repo, pr),
+    ciChecks(call, repo, pr.head.sha, config),
   ]);
-  return inputsKey(pr, reviews, unresolvedCodeRabbitThreads(threads), headSeenAt(runs, pr));
+  return inputsKey(
+    pr,
+    reviews,
+    unresolvedCodeRabbitThreads(threads),
+    headSeenAt(runs, pr),
+    checks && checksKey(checks),
+  );
+}
+
+/** What the named check runs say on the head (checks.mjs); undefined when the caller names none. */
+async function ciChecks(call, repo, sha, config) {
+  if (config.requiredChecks.length === 0 && config.pathFilteredChecks.length === 0)
+    return undefined;
+  const runs = await headCheckRuns(call, repo, sha);
+  return checkResults(config.requiredChecks, config.pathFilteredChecks, runs);
 }
 
 /** The pull request's own pr-gate runs: on its head branch, since it was opened. */
@@ -225,11 +243,12 @@ async function evaluateOnce(call, repo, number, config) {
   }
   const sha = pr.head.sha;
   await postStatus(call, repo, sha, { state: 'pending', description: 'evaluating' });
-  const [files, events, reviews, runs] = await Promise.all([
+  const [files, events, reviews, runs, checks] = await Promise.all([
     all(call, `/repos/${repo}/pulls/${number}/files`),
     all(call, `/repos/${repo}/issues/${number}/events`),
     all(call, `/repos/${repo}/pulls/${number}/reviews`),
     pushRuns(call, repo, pr),
+    ciChecks(call, repo, sha, config),
   ]);
   const seenAt = headSeenAt(runs, pr);
   const added = labelAdded(pr, events);
@@ -251,12 +270,20 @@ async function evaluateOnce(call, repo, number, config) {
       unresolved: unresolvedCodeRabbitThreads(threads),
     },
     ownerApproved: approvedOnHead(reviews, sha, OWNER),
+    checks,
   };
   const verdict = decide(facts);
   console.log(`#${number} at ${sha}: ${verdict.state}: ${verdict.description}`);
   console.log(JSON.stringify(facts));
   await postStatus(call, repo, sha, verdict);
-  return { sha, key: inputsKey(pr, reviews, facts.coderabbit.unresolved, seenAt) };
+  const key = inputsKey(
+    pr,
+    reviews,
+    facts.coderabbit.unresolved,
+    seenAt,
+    checks && checksKey(checks),
+  );
+  return { sha, key };
 }
 
 /**
@@ -283,11 +310,19 @@ async function blockHead(call, repo, number, payload) {
 }
 
 /**
- * The configuration from the env: the high-risk path test and the release-notes branch prefix.
+ * The configuration from the env: the high-risk path test, the release-notes branch prefix and the
+ * check runs to wait for.
  * @returns {Config}
  */
 export function configFrom(env) {
-  return { isRisky: matcher(env.RISKY ?? ''), releaseNotesPrefix: env.RELEASE_NOTES_PREFIX ?? '' };
+  return {
+    isRisky: matcher(env.RISKY ?? ''),
+    releaseNotesPrefix: env.RELEASE_NOTES_PREFIX ?? '',
+    requiredChecks: checkNames(env.REQUIRED_CHECKS ?? ''),
+    pathFilteredChecks: checkNames(env.PATH_FILTERED_CHECKS ?? '').filter(
+      (n) => !checkNames(env.REQUIRED_CHECKS ?? '').includes(n),
+    ),
+  };
 }
 
 export async function main(env = process.env, fetchImpl = globalThis.fetch) {

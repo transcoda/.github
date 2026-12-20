@@ -13,6 +13,9 @@
 //    only OWNER's approval, and so do a release workflow's release-notes pull requests
 //    (github-actions[bot] on a branch of this repository under the caller's `release-notes-prefix`)
 //    where the caller names that prefix.
+// 3. The check runs the caller names (`required-checks`, `path-filtered-checks`; checks.mjs) have
+//    finished and passed on the head commit: until then the status is pending, and a failed,
+//    cancelled or timed-out run fails it.
 // Core and transcoda-plugins ran this as their own scripts/pr-gate.ts and scripts/pr-gate.mjs;
 // equivalence.test.mjs holds the shared action to what those did.
 
@@ -160,7 +163,9 @@ export function unresolvedCodeRabbitThreads(threads) {
  * The verdict from the facts: `risky` (high-risk paths changed), `truncated` (the file list was cut
  * short, so assume one), `label` (null, or `{ at, by, maintainer }`), `headSeenAt` (when the head
  * commit was pushed to this pull request), `author` (`owner`, `renovate`, `release-notes` or
- * `external`), `coderabbit` (`{ review, unresolved }`) and `ownerApproved` (on the head).
+ * `external`), `coderabbit` (`{ review, unresolved }`), `ownerApproved` (on the head) and `checks`
+ * (checks.mjs's `checkResults` on the head; left out when the caller names none). A problem fails
+ * the status; with none, a check run not finished yet keeps it pending.
  */
 export function decide(f) {
   const problems = [];
@@ -195,25 +200,36 @@ export function decide(f) {
   if (f.author === 'release-notes' && !f.ownerApproved) {
     problems.push(`release notes: needs ${OWNER} to approve the head commit`);
   }
+  const checks = f.checks ?? { failed: [], pending: [], passed: [] };
+  if (checks.failed.length > 0) problems.push(`failed: ${checks.failed.join(', ')}`);
+  if (problems.length === 0 && checks.pending.length > 0) {
+    return cut('pending', `waiting for ${checks.pending.join(', ')}`);
+  }
   if (problems.length === 0) {
     const notes = [
       f.risky.length > 0 || f.truncated ? `${LABEL} by ${f.label?.by}` : 'no high-risk paths',
     ];
     if (f.author === 'external') notes.push(`CodeRabbit reviewed, ${OWNER} approved`);
     if (f.author === 'renovate' || f.author === 'release-notes') notes.push(`${OWNER} approved`);
-    return { state: 'success', description: notes.join('; ') };
+    if (checks.passed.length > 0) notes.push(`${checks.passed.join(', ')} passed`);
+    return cut('success', notes.join('; '));
   }
-  const text = problems.join('; ');
-  return { state: 'failure', description: text.length > 140 ? `${text.slice(0, 139)}…` : text };
+  return cut('failure', problems.join('; '));
+}
+
+/** A verdict, its description cut to the 140 characters a commit status takes. */
+function cut(state, text) {
+  return { state, description: text.length > 140 ? `${text.slice(0, 139)}…` : text };
 }
 
 /**
  * What a verdict was read from, apart from the files (a push changes the head): two evaluations
  * with the same key read the same pull request. `unresolved` is CodeRabbit's open thread count,
  * read for an external pull request only (0 otherwise); `seenAt` is `headSeenAt` as read (a
- * reopen keeps the head but starts a new push run).
+ * reopen keeps the head but starts a new push run); `checks` is checks.mjs's `checksKey` of the
+ * head's check runs, null when the caller names none.
  */
-export function inputsKey(pr, reviews, unresolved = 0, seenAt = null) {
+export function inputsKey(pr, reviews, unresolved = 0, seenAt = null, checks = null) {
   return JSON.stringify([
     pr.head.sha,
     pr.base?.ref ?? null,
@@ -221,6 +237,7 @@ export function inputsKey(pr, reviews, unresolved = 0, seenAt = null) {
     reviews.map((r) => [r.id ?? null, r.state, r.commit_id]),
     unresolved,
     seenAt,
+    checks,
   ]);
 }
 
@@ -248,6 +265,8 @@ export function targets(eventName, payload, input) {
       (action === 'edited' && changes?.base !== undefined);
     return { numbers: [num(pr?.number)], removeLabel: pushed };
   }
+  // A review changed (PR review) or a workflow whose jobs the gate waits for finished (CI): the
+  // pull requests with that head commit.
   if (eventName === 'workflow_run') {
     const run = payload.workflow_run;
     const sha = run?.head_sha;
