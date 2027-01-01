@@ -5,7 +5,8 @@
 //   node pr-gate.mjs
 // Env: GITHUB_TOKEN, GITHUB_REPOSITORY, GITHUB_EVENT_NAME, GITHUB_EVENT_PATH, GITHUB_RUN_ID (set by
 // Actions); GATE_STEP (`invalidate` or `evaluate`), RISKY (the high-risk path globs, one per line;
-// needed to evaluate), RELEASE_NOTES_PREFIX (empty: no release-notes authors), REQUIRED_CHECKS and
+// needed to evaluate), RELEASE_NOTES_PREFIX (empty: no release-notes authors), RECORDING_PREFIX and
+// RECORDING_PATHS (empty prefix: no recording authors; the path globs they may change), REQUIRED_CHECKS and
 // PATH_FILTERED_CHECKS (check-run names, one per line, that must pass on the head; checks.mjs),
 // PR_NUMBER (a run by hand), INVALIDATE_RESULT (the `invalidate` job's result, for the evaluate step).
 import { readFileSync } from 'node:fs';
@@ -24,6 +25,7 @@ import {
   labelAdded,
   labelPredatesPush,
   OWNER,
+  recordingOrExternal,
   riskyPaths,
   targets,
   unresolvedCodeRabbitThreads,
@@ -33,6 +35,7 @@ import {
 const MAINTAINER_PERMISSIONS = ['admin', 'maintain', 'write'];
 
 /** @typedef {{ isRisky: (path: string) => boolean, releaseNotesPrefix: string,
+ *   recordingPrefix: string, isRecording: (path: string) => boolean,
  *   requiredChecks: string[], pathFilteredChecks: string[] }} Config */
 
 /** A caller of the REST and GraphQL API with the token; `fetchImpl` is replaced in tests. */
@@ -196,13 +199,13 @@ async function gate(call, repo, number, config) {
 /**
  * The inputs key of the pull request as it is now: its reviews, its last push (a push or reopen
  * started meanwhile, whose label removal may have failed, makes an older verdict stale) and, when
- * external, CodeRabbit's threads.
+ * external or on a recording branch, CodeRabbit's threads (the same condition as evaluateOnce's).
  */
 async function currentKey(call, repo, pr, config) {
-  const external = authorOf(pr, repo, config.releaseNotesPrefix) === 'external';
+  const claimed = authorOf(pr, repo, config.releaseNotesPrefix, config.recordingPrefix);
   const [reviews, threads, runs, checks] = await Promise.all([
     all(call, `/repos/${repo}/pulls/${pr.number}/reviews`),
-    external ? reviewThreads(call, repo, pr.number) : [],
+    readsThreads(claimed) ? reviewThreads(call, repo, pr.number) : [],
     pushRuns(call, repo, pr),
     ciChecks(call, repo, pr.head.sha, config),
   ]);
@@ -213,6 +216,14 @@ async function currentKey(call, repo, pr, config) {
     headSeenAt(runs, pr),
     checks && checksKey(checks),
   );
+}
+
+/**
+ * Whether CodeRabbit's threads are read: for an external pull request, and for one on a recording
+ * branch, which its files may still make external.
+ */
+function readsThreads(claimed) {
+  return claimed === 'external' || claimed === 'recording';
 }
 
 /** What the named check runs say on the head (checks.mjs); undefined when the caller names none. */
@@ -252,12 +263,15 @@ async function evaluateOnce(call, repo, number, config) {
   ]);
   const seenAt = headSeenAt(runs, pr);
   const added = labelAdded(pr, events);
-  const author = authorOf(pr, repo, config.releaseNotesPrefix);
+  const truncated = files.length < pr.changed_files;
+  const claimed = authorOf(pr, repo, config.releaseNotesPrefix, config.recordingPrefix);
+  const author =
+    claimed === 'recording' ? recordingOrExternal(files, truncated, config.isRecording) : claimed;
   // Only an external pull request needs CodeRabbit; its threads cost a GraphQL call per 100.
-  const threads = author === 'external' ? await reviewThreads(call, repo, number) : [];
+  const threads = readsThreads(claimed) ? await reviewThreads(call, repo, number) : [];
   const facts = {
     risky: riskyPaths(files, config.isRisky),
-    truncated: files.length < pr.changed_files,
+    truncated,
     label: added && {
       at: added.at,
       by: added.by,
@@ -310,14 +324,18 @@ async function blockHead(call, repo, number, payload) {
 }
 
 /**
- * The configuration from the env: the high-risk path test, the release-notes branch prefix and the
- * check runs to wait for.
+ * The configuration from the env: the high-risk path test, the release-notes and recording branch
+ * prefixes, the paths a recording may change (a prefix without any is an error) and the check runs
+ * to wait for.
  * @returns {Config}
  */
 export function configFrom(env) {
+  const recordingPrefix = env.RECORDING_PREFIX ?? '';
   return {
     isRisky: matcher(env.RISKY ?? ''),
     releaseNotesPrefix: env.RELEASE_NOTES_PREFIX ?? '',
+    recordingPrefix,
+    isRecording: recordingPrefix === '' ? () => false : matcher(env.RECORDING_PATHS ?? ''),
     requiredChecks: checkNames(env.REQUIRED_CHECKS ?? ''),
     pathFilteredChecks: checkNames(env.PATH_FILTERED_CHECKS ?? '').filter(
       (n) => !checkNames(env.REQUIRED_CHECKS ?? '').includes(n),

@@ -12,7 +12,9 @@
 //    Renovate's own pull requests (the renovate[bot] app, on a branch of this repository) need
 //    only OWNER's approval, and so do a release workflow's release-notes pull requests
 //    (github-actions[bot] on a branch of this repository under the caller's `release-notes-prefix`)
-//    where the caller names that prefix.
+//    where the caller names that prefix. A recording workflow's pull requests (the same app, under
+//    the caller's `recording-prefix`) need only it too, while every path they change is one of the
+//    caller's `recording-paths`; with any other path they are external.
 // 3. The check runs the caller names (`required-checks`, `path-filtered-checks`; checks.mjs) have
 //    finished and passed on the head commit: until then the status is pending, and a failed,
 //    cancelled or timed-out run fails it.
@@ -50,28 +52,45 @@ export function riskyPaths(files, isRisky) {
  * a branch of this repository.
  * `release-notes`: only when `releaseNotesPrefix` is set: ACTIONS_BOT (a Bot account) from a
  * branch of this repository whose name starts with it (plugins' release.yml opens these on
- * `release-notes/`). Anything else, a fork, a look-alike name or another branch included, is
- * `external`.
+ * `release-notes/`). `recording`: the same for `recordingPrefix` (plugins' record.yml, on
+ * `record/`), and only a claim by branch name: `recordingOrExternal` checks its files. Anything
+ * else, a fork, a look-alike name or another branch included, is `external`.
  * @param {{ user: { login: string, type: string } | null,
  *   head: { ref?: string, repo: { full_name: string } | null } }} pr
  * @param {string} repository
  * @param {string} [releaseNotesPrefix]
- * @returns {'owner' | 'renovate' | 'release-notes' | 'external'}
+ * @param {string} [recordingPrefix]
+ * @returns {'owner' | 'renovate' | 'release-notes' | 'recording' | 'external'}
  */
-export function authorOf(pr, repository, releaseNotesPrefix = '') {
+export function authorOf(pr, repository, releaseNotesPrefix = '', recordingPrefix = '') {
   if (pr.user?.login === OWNER && pr.user.type === 'User') return 'owner';
   if (pr.head.repo?.full_name !== repository) return 'external';
   if (pr.user?.login === RENOVATE && pr.user.type === 'Bot') return 'renovate';
-  if (
-    releaseNotesPrefix !== '' &&
-    pr.user?.login === ACTIONS_BOT &&
-    pr.user.type === 'Bot' &&
-    typeof pr.head.ref === 'string' &&
-    pr.head.ref.startsWith(releaseNotesPrefix)
-  ) {
-    return 'release-notes';
-  }
+  if (pr.user?.login !== ACTIONS_BOT || pr.user.type !== 'Bot') return 'external';
+  const ref = pr.head.ref;
+  if (typeof ref !== 'string') return 'external';
+  if (releaseNotesPrefix !== '' && ref.startsWith(releaseNotesPrefix)) return 'release-notes';
+  if (recordingPrefix !== '' && ref.startsWith(recordingPrefix)) return 'recording';
   return 'external';
+}
+
+/**
+ * Whether a pull request on a recording branch is one: `recording` when the file list is whole, not
+ * empty, and every changed path (a rename counts with both names) is a recording path; otherwise
+ * `external`, with all that an external pull request needs.
+ * @param {{ filename: string, previous_filename?: string }[]} files
+ * @param {boolean} truncated
+ * @param {(path: string) => boolean} isRecording
+ * @returns {'recording' | 'external'}
+ */
+export function recordingOrExternal(files, truncated, isRecording) {
+  if (truncated || files.length === 0) return 'external';
+  const ok = files.every(
+    (f) =>
+      isRecording(f.filename) &&
+      (f.previous_filename === undefined || isRecording(f.previous_filename)),
+  );
+  return ok ? 'recording' : 'external';
 }
 
 /** The last time the label was added, and by whom; null when the label is not on the pull request now. */
@@ -162,8 +181,8 @@ export function unresolvedCodeRabbitThreads(threads) {
 /**
  * The verdict from the facts: `risky` (high-risk paths changed), `truncated` (the file list was cut
  * short, so assume one), `label` (null, or `{ at, by, maintainer }`), `headSeenAt` (when the head
- * commit was pushed to this pull request), `author` (`owner`, `renovate`, `release-notes` or
- * `external`), `coderabbit` (`{ review, unresolved }`), `ownerApproved` (on the head) and `checks`
+ * commit was pushed to this pull request), `author` (`owner`, `renovate`, `release-notes`,
+ * `recording` or `external`), `coderabbit` (`{ review, unresolved }`), `ownerApproved` (on the head) and `checks`
  * (checks.mjs's `checkResults` on the head; left out when the caller names none). A problem fails
  * the status; with none, a check run not finished yet keeps it pending.
  */
@@ -200,6 +219,9 @@ export function decide(f) {
   if (f.author === 'release-notes' && !f.ownerApproved) {
     problems.push(`release notes: needs ${OWNER} to approve the head commit`);
   }
+  if (f.author === 'recording' && !f.ownerApproved) {
+    problems.push(`recording: needs ${OWNER} to approve the head commit`);
+  }
   const checks = f.checks ?? { failed: [], pending: [], passed: [] };
   if (checks.failed.length > 0) problems.push(`failed: ${checks.failed.join(', ')}`);
   if (problems.length === 0 && checks.pending.length > 0) {
@@ -210,7 +232,9 @@ export function decide(f) {
       f.risky.length > 0 || f.truncated ? `${LABEL} by ${f.label?.by}` : 'no high-risk paths',
     ];
     if (f.author === 'external') notes.push(`CodeRabbit reviewed, ${OWNER} approved`);
-    if (f.author === 'renovate' || f.author === 'release-notes') notes.push(`${OWNER} approved`);
+    if (['renovate', 'release-notes', 'recording'].includes(f.author)) {
+      notes.push(`${OWNER} approved`);
+    }
     if (checks.passed.length > 0) notes.push(`${checks.passed.join(', ')} passed`);
     return cut('success', notes.join('; '));
   }
@@ -225,7 +249,7 @@ function cut(state, text) {
 /**
  * What a verdict was read from, apart from the files (a push changes the head): two evaluations
  * with the same key read the same pull request. `unresolved` is CodeRabbit's open thread count,
- * read for an external pull request only (0 otherwise); `seenAt` is `headSeenAt` as read (a
+ * read for an external pull request, or one on a recording branch, only (0 otherwise); `seenAt` is `headSeenAt` as read (a
  * reopen keeps the head but starts a new push run); `checks` is checks.mjs's `checksKey` of the
  * head's check runs, null when the caller names none.
  */

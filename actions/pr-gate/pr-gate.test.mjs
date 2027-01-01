@@ -157,6 +157,59 @@ describe('evaluate', () => {
     assert.ok(!notes.calls.some((c) => c.key === 'POST /graphql'));
   });
 
+  it('a recording needs only the owner, until it changes another path', async () => {
+    const bot = pull({
+      user: { login: 'github-actions[bot]', type: 'Bot' },
+      head: { sha: HEAD, ref: 'record/x', repo: { full_name: REPO } },
+    });
+    const verdict = async (filename, over) => {
+      const gh = fakeGitHub(
+        routes({
+          [`GET ${P}/pulls/7`]: bot,
+          [`GET ${P}/pulls/7/files?per_page=100`]: [{ filename }],
+          [`GET ${P}/pulls/7/reviews?per_page=100`]: [
+            {
+              id: 1,
+              user: { login: OWNER },
+              state: 'APPROVED',
+              commit_id: HEAD,
+              submitted_at: AFTER,
+            },
+          ],
+          'POST /graphql': {
+            data: {
+              repository: {
+                pullRequest: {
+                  reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+                },
+              },
+            },
+          },
+          [RUNS.replace('branch=feature', 'branch=record%2Fx')]: { workflow_runs: [] },
+        }),
+      );
+      await main(env('pull_request_target', PR_EVENT, over), gh.fetch);
+      const posted = statuses(gh.calls);
+      assert.equal(posted.length, 2);
+      return posted[1].description;
+    };
+    const inputs = { RECORDING_PREFIX: 'record/', RECORDING_PATHS: 'plugins/*/fixtures/**' };
+    const fixture = 'plugins/ntfy/fixtures/versions.json';
+    const external = 'external: needs CodeRabbit to review the head commit';
+    assert.equal(await verdict(fixture, inputs), `no high-risk paths; ${OWNER} approved`);
+    assert.equal(await verdict('plugins/ntfy/src/index.ts', inputs), external);
+    assert.equal(await verdict(fixture, {}), external);
+  });
+
+  it('refuses a recording prefix with no paths before calling the API', async () => {
+    const gh = fakeGitHub(routes());
+    await assert.rejects(
+      main(env('pull_request_target', PR_EVENT, { RECORDING_PREFIX: 'record/' }), gh.fetch),
+      /No glob patterns/,
+    );
+    assert.deepEqual(gh.calls, []);
+  });
+
   it('posts nothing for a closed pull request', async () => {
     const gh = fakeGitHub(routes({ [`GET ${P}/pulls/7`]: pull({ state: 'closed' }) }));
     await main(env('pull_request_target', PR_EVENT), gh.fetch);

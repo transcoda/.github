@@ -391,7 +391,10 @@ requires. Three rules:
    review threads left unresolved. Renovate's pull requests (the `renovate[bot]` app, on a branch
    of the repository) need only the owner's approval, and so do a release workflow's
    release-notes pull requests (`github-actions[bot]` on a branch of the repository starting with
-   `release-notes-prefix`) where that input is set.
+   `release-notes-prefix`) where that input is set. A recording workflow's pull requests (the same
+   app, on a branch starting with `recording-prefix`) need only the owner's approval too, but only
+   while every path they change, a rename's old name included, matches `recording-paths`: with any
+   other path, or a file list cut short, they are external.
 3. The check runs named in `required-checks` (a job's check-run name, such as `check` or `e2e`)
    have finished and passed on the head commit. Until each has, the status is pending (`waiting
    for check, e2e`); a run that failed, was cancelled, timed out or needs approval fails it
@@ -425,6 +428,8 @@ evaluated by the old copy until it merges.
 | `risky` | `''` | High-risk paths, one glob per line (the `file-size` syntax: `**`, `*`, `?`, `{a,b}`, `!` excludes, `#` comments). Needed to evaluate; none fails the run. |
 | `invalidate-result` | `''` | The `evaluate` step's `${{ needs.invalidate.result }}`; `failure` or `cancelled` posts a failure on the head. |
 | `release-notes-prefix` | `''` | The branch prefix of release-notes pull requests; empty for none. |
+| `recording-prefix` | `''` | The branch prefix of a recording workflow's pull requests; empty for none. |
+| `recording-paths` | `''` | The paths those may change, one glob per line (the `risky` syntax). A prefix with no paths fails the run. |
 | `required-checks` | `''` | Check-run names, one per line, that must finish and pass on the head (rule 3); empty for none. |
 | `path-filtered-checks` | `''` | Check-run names of a workflow with a `paths:` filter: absent, they don't apply; present, they must pass. |
 | `pr` | `${{ github.event.inputs.pr }}` | The pull request of a run by hand. |
@@ -437,11 +442,11 @@ and the `evaluate` job's condition lets through its `pull_request` runs, so the 
 again when that workflow ends, a re-run included. `workflow_run` hands over only the head commit:
 the action evaluates every open pull request with that head, reading everything through the API. This repository's own
 [`pr-gate.yml`](.github/workflows/pr-gate.yml) and `pr-review.yml` are the pattern; another
-repository uses `transcoda/.github/actions/pr-gate@<sha> # v1.4.0` in both jobs instead of the
+repository uses `transcoda/.github/actions/pr-gate@<sha> # v1.5.0` in both jobs instead of the
 checkout and `./actions/pr-gate`. Core's `evaluate` step:
 
 ```yaml
-      - uses: transcoda/.github/actions/pr-gate@<sha> # v1.4.0
+      - uses: transcoda/.github/actions/pr-gate@<sha> # v1.5.0
         with:
           step: evaluate
           invalidate-result: ${{ needs.invalidate.result }}
