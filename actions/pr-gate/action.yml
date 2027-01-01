@@ -10,6 +10,12 @@ inputs:
   release-notes-prefix:
     description: Branch prefix of a release workflow's release-notes pull requests (github-actions[bot] on a branch of this repository), which need only the owner's approval. Empty for none.
     default: ''
+  recording-prefix:
+    description: Branch prefix of a recording workflow's pull requests (github-actions[bot] on a branch of this repository), which need only the owner's approval while they change nothing but `recording-paths`. Empty for none.
+    default: ''
+  recording-paths:
+    description: The paths a recording pull request may change, one glob per line (the `risky` syntax); with any other path it counts as external. Needed with `recording-prefix`.
+    default: ''
   required-checks:
     description: "Check-run names (a job's name), one per line, that must finish and pass on the head commit before the status is a success: pending until then, a failure if one fails, is cancelled or times out. A job skipped by its `if:` passes. Empty: the status doesn't wait for CI."
     default: ''
@@ -35,6 +41,8 @@ runs:
         GATE_STEP: ${{ inputs.step }}
         RISKY: ${{ inputs.risky }}
         RELEASE_NOTES_PREFIX: ${{ inputs.release-notes-prefix }}
+        RECORDING_PREFIX: ${{ inputs.recording-prefix }}
+        RECORDING_PATHS: ${{ inputs.recording-paths }}
         REQUIRED_CHECKS: ${{ inputs.required-checks }}
         PATH_FILTERED_CHECKS: ${{ inputs.path-filtered-checks }}
         PR_NUMBER: ${{ inputs.pr }}

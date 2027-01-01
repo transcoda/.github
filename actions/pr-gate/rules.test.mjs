@@ -243,6 +243,24 @@ describe('decide', () => {
     );
   });
 
+  it("passes a recording with the owner's approval, and fails it without it or the label", () => {
+    const owner = approvals([review(OWNER, 'APPROVED')]);
+    assert.deepEqual(decide(facts({ author: 'recording', ...owner })), {
+      state: 'success',
+      description: `no high-risk paths; ${OWNER} approved`,
+    });
+    assert.deepEqual(
+      decide(facts({ author: 'recording', ...approvals([review(CODERABBIT, 'APPROVED')]) })),
+      { state: 'failure', description: `recording: needs ${OWNER} to approve the head commit` },
+    );
+    const stale = approvals([review(OWNER, 'APPROVED', OLD)]);
+    assert.equal(decide(facts({ author: 'recording', ...stale })).state, 'failure');
+    assert.equal(
+      decide(facts({ author: 'recording', risky: ['scripts/x.mjs'], ...owner })).state,
+      'failure',
+    );
+  });
+
   it('release notes on a high-risk path need the label too', () => {
     const owner = approvals([review(OWNER, 'APPROVED')]);
     assert.equal(
